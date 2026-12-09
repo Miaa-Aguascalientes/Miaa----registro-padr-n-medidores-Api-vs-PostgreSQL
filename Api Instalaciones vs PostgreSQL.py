@@ -198,36 +198,45 @@ def obtener_columnas_y_tipos_tabla(engine_pg, schema, table):
 def _expresion_select_casteada(col_name, pg_type, alias="s"):
   expr = f'{alias}."{col_name}"'
   if "double precision" in pg_type or "real" in pg_type or "numeric" in pg_type:
-    pg_target = "DOUBLE PRECISION" if "double" in pg_type else ("REAL" if "real" in pg_type else "NUMERIC")
+    pg_target = (
+        "DOUBLE PRECISION"
+        if "double" in pg_type
+        else ("REAL" if "real" in pg_type else "NUMERIC")
+    )
     return (
         f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
         f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
-        f"THEN NULL ELSE CAST(REPLACE(TRIM(CAST({expr} AS TEXT)), ',', '') AS {pg_target}) END"
+        f"THEN NULL ELSE CAST(REPLACE(TRIM(CAST({expr} AS TEXT)), ',', '') AS"
+        f" {pg_target}) END"
     )
   if "bigint" in pg_type:
     return (
         f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
         f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
-        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS BIGINT) END"
+        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS"
+        " BIGINT) END"
     )
   if "integer" in pg_type or "smallint" in pg_type:
     pg_target = "INTEGER" if "integer" in pg_type else "SMALLINT"
     return (
         f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
         f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
-        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS {pg_target}) END"
+        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS"
+        f" {pg_target}) END"
     )
   if "timestamp with time zone" in pg_type:
     return (
         f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
         f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
-        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITH TIME ZONE) END"
+        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITH TIME"
+        " ZONE) END"
     )
   if "timestamp without time zone" in pg_type:
     return (
         f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
         f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
-        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITHOUT TIME ZONE) END"
+        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITHOUT"
+        " TIME ZONE) END"
     )
   if "date" in pg_type and "time" not in pg_type:
     return (
@@ -239,7 +248,10 @@ def _expresion_select_casteada(col_name, pg_type, alias="s"):
 
 
 def calcular_candidatos_sheets_etapa2(engine_pg):
-  """Descarga la hoja etapa2 (gid=1668332296) y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor."""
+  """Descarga la hoja etapa2 (gid=1668332296) y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor.
+
+  Permite que se repita Cliente si Predio_Viv es distinto (evitando duplicar la misma pareja Cliente+Predio_Viv o _Serie ya existente).
+  """
   df_s2 = pd.read_csv(SHEET_ETAPA2_URL)
   if df_s2.empty:
     return {
@@ -294,20 +306,35 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
         text("""
             SELECT
                 TRIM(CAST("Cliente" AS TEXT)) AS cli_ex,
+                TRIM(CAST("Predio_Viv" AS TEXT)) AS pred_ex,
                 TRIM(CAST("_Serie" AS TEXT)) AS ser_ex
             FROM "Usuarios"."usuarios_miaa_conmedidor"
         """),
         con=conn_s2,
     )
 
-  set_cli_ex = set(
-      df_exist["cli_ex"][~df_exist["cli_ex"].str.lower().isin(invalidos)].dropna()
-  )
+  pares_existentes = set()
+  for _, r_ex in df_exist.iterrows():
+    c_e = (
+        str(r_ex["cli_ex"]).strip()
+        if r_ex["cli_ex"] is not None and pd.notna(r_ex["cli_ex"])
+        else ""
+    )
+    p_e = (
+        str(r_ex["pred_ex"]).strip()
+        if r_ex["pred_ex"] is not None and pd.notna(r_ex["pred_ex"])
+        else ""
+    )
+    c_e_k = c_e.lower()
+    p_e_k = p_e.lower()
+    if c_e_k not in invalidos or p_e_k not in invalidos:
+      pares_existentes.add((c_e_k, p_e_k))
+
   set_ser_ex = set(
       df_exist["ser_ex"][~df_exist["ser_ex"].str.lower().isin(invalidos)].dropna()
   )
 
-  vistos_cli_lote = set()
+  vistos_pares_lote = set()
   vistos_ser_lote = set()
   filas_a_insertar = []
   ahora_mx = datetime.now(ZONA_MEXICO)
@@ -325,21 +352,27 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
 
     cli_key = cli_val.lower()
     ser_key = ser_val.lower()
+    pred_key = pred_val.lower()
 
-    if cli_key in invalidos and ser_key in invalidos:
-      continue
-    if cli_key and cli_key not in invalidos and (
-        cli_val in set_cli_ex or cli_val in vistos_cli_lote
-    ):
-      continue
-    if ser_key and ser_key not in invalidos and (
-        ser_val in set_ser_ex or ser_val in vistos_ser_lote
-    ):
+    tiene_cli = cli_key not in invalidos
+    tiene_pred = pred_key not in invalidos
+    tiene_ser = ser_key not in invalidos
+
+    if not tiene_cli and not tiene_pred and not tiene_ser:
       continue
 
-    if cli_key and cli_key not in invalidos:
-      vistos_cli_lote.add(cli_val)
-    if ser_key and ser_key not in invalidos:
+    par_actual = (cli_key, pred_key)
+    if (tiene_cli or tiene_pred) and (
+        par_actual in pares_existentes or par_actual in vistos_pares_lote
+    ):
+      continue
+
+    if tiene_ser and (ser_val in set_ser_ex or ser_val in vistos_ser_lote):
+      continue
+
+    if tiene_cli or tiene_pred:
+      vistos_pares_lote.add(par_actual)
+    if tiene_ser:
       vistos_ser_lote.add(ser_val)
 
     etapa_val = (
@@ -1792,9 +1825,11 @@ with tab3:
     )
     st.markdown(
         "Primero consulta cuántos registros nuevos de la hoja **`etapa2`** se"
-        " pueden insertar en `\"Usuarios\".\"usuarios_miaa_conmedidor\"` sin"
-        " repetir `Cliente` ni `_Serie` (permitiendo que `Predio_Viv` se"
-        " repita), y después decide si deseas insertarlos."
+        " pueden insertar en `\"Usuarios\".\"usuarios_miaa_conmedidor\"`"
+        " (permitiendo que se repita `Cliente` o `_Serie` si tienen un"
+        " `Predio_Viv` distinto y no duplican exactamente la misma pareja"
+        " `Cliente` + `Predio_Viv` ni una serie ya registrada), y después"
+        " decide si deseas insertarlos."
     )
 
     if st.button(
@@ -2652,11 +2687,18 @@ with tab4:
                   ),
               )
               .rename(columns={"cli_u": "cliente"})
-              .sort_values(by=["veces_repetido", "cliente"], ascending=[False, True])
+              .sort_values(
+                  by=["veces_repetido", "cliente"], ascending=[False, True]
+              )
           )
         else:
           df_dup_cliente_u = pd.DataFrame(
-              columns=["cliente", "veces_repetido", "predios_asociados", "series_asociadas"]
+              columns=[
+                  "cliente",
+                  "veces_repetido",
+                  "predios_asociados",
+                  "series_asociadas",
+              ]
           )
 
         m_cli_val = df_m_full[~df_m_full["cli_m"].isin(valores_invalidos)]
@@ -2678,11 +2720,18 @@ with tab4:
                   ),
               )
               .rename(columns={"cli_m": "cliente"})
-              .sort_values(by=["veces_repetido", "cliente"], ascending=[False, True])
+              .sort_values(
+                  by=["veces_repetido", "cliente"], ascending=[False, True]
+              )
           )
         else:
           df_dup_cliente_m = pd.DataFrame(
-              columns=["cliente", "veces_repetido", "predios_asociados", "series_asociadas"]
+              columns=[
+                  "cliente",
+                  "veces_repetido",
+                  "predios_asociados",
+                  "series_asociadas",
+              ]
           )
 
         u_ser_val = df_u_keys[~df_u_keys["ser_u"].isin(valores_invalidos)]
@@ -2708,11 +2757,19 @@ with tab4:
                   ),
               )
               .rename(columns={"ser_u": "_Serie"})
-              .sort_values(by=["veces_repetida", "_Serie"], ascending=[False, True])
+              .sort_values(
+                  by=["veces_repetida", "_Serie"], ascending=[False, True]
+              )
           )
         else:
           df_dup_serie_u = pd.DataFrame(
-              columns=["_Serie", "veces_repetida", "clientes_distintos", "clientes", "predios"]
+              columns=[
+                  "_Serie",
+                  "veces_repetida",
+                  "clientes_distintos",
+                  "clientes",
+                  "predios",
+              ]
           )
 
         m_ser_val = df_m_full[~df_m_full["ser_m"].isin(valores_invalidos)]
@@ -2738,11 +2795,19 @@ with tab4:
                   ),
               )
               .rename(columns={"ser_m": "serie_medidor"})
-              .sort_values(by=["veces_repetida", "serie_medidor"], ascending=[False, True])
+              .sort_values(
+                  by=["veces_repetida", "serie_medidor"], ascending=[False, True]
+              )
           )
         else:
           df_dup_serie_m = pd.DataFrame(
-              columns=["serie_medidor", "veces_repetida", "clientes_distintos", "clientes", "predios"]
+              columns=[
+                  "serie_medidor",
+                  "veces_repetida",
+                  "clientes_distintos",
+                  "clientes",
+                  "predios",
+              ]
           )
 
         agregar_log(
