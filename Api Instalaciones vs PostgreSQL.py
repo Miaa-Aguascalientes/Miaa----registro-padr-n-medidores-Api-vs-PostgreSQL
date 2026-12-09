@@ -1956,16 +1956,16 @@ with tab4:
       " usuarios_miaa_conmedidor"
   )
   st.markdown(
-      "Revisa la cantidad total de medidores en `medidores_inteligentes`,"
-      " cuántos no aparecen en `usuarios_miaa_conmedidor`, los casos con"
-      " `etapa = '2'` en `usuarios_miaa_conmedidor` y `etapa = '1'` en"
-      " `medidores_inteligentes`, y **por qué existen más registros con"
-      " `etapa = '1'` en `usuarios_miaa_conmedidor` que en"
-      " `medidores_inteligentes`**."
+      "Audita `medidores_inteligentes` frente a `usuarios_miaa_conmedidor`,"
+      " verifica **números de `Cliente` duplicados** y **números de serie"
+      " repetidos**, y analiza por qué existen más registros con `etapa = '1'`"
+      " en `usuarios_miaa_conmedidor` que en `medidores_inteligentes`"
+      " (teniendo en cuenta que `Predio_Viv` sí puede repetirse, pero `Cliente`"
+      " y serie del medidor no)."
   )
 
   if st.button(
-      "Ejecutar Auditoría Completa (Cantidad, Ausentes y Etapas)",
+      "Ejecutar Auditoría Completa (Cantidad, Ausentes, Etapas y Duplicados)",
       type="primary",
       key="btn_auditoria_tab4",
       use_container_width=True,
@@ -2020,25 +2020,42 @@ with tab4:
             con=conn_aud,
         )
 
+        # Medidores en medidores_inteligentes que no aparecen en usuarios_miaa_conmedidor
         query_ausentes_en_usuarios = text(f"""
             SELECT {cols_m_wkt}
             FROM "Medidores"."medidores_inteligentes" AS m
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                WHERE TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
-                  AND TRIM(CAST(m.predio AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                WHERE (
+                    m.cliente IS NOT NULL
+                    AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                    AND TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                )
+                OR (
+                    m.serie IS NOT NULL
+                    AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                    AND TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+                )
+                OR (
+                    (m.cliente IS NULL OR TRIM(CAST(m.cliente AS TEXT)) IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0'))
+                    AND (m.serie IS NULL OR TRIM(CAST(m.serie AS TEXT)) IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0'))
+                    AND TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+                    AND TRIM(CAST(m.predio AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                )
             )
         """)
         df_ausentes_usuarios = pd.read_sql(
             query_ausentes_en_usuarios, con=conn_aud
         )
 
-        query_u2_m1 = text(f"""
+        # Casos etapa = '2' en usuarios y etapa = '1' en medidores_inteligentes
+        query_u2_m1 = text("""
             SELECT
                 m.fid,
                 ST_AsText(m.geom) AS geom,
                 TRIM(CAST(m.predio AS TEXT)) AS predio,
+                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
                 m.cliente AS cliente_mi,
                 u."Cliente" AS cliente_u,
                 m.serie AS serie_mi,
@@ -2049,77 +2066,145 @@ with tab4:
                 m.colonia
             FROM "Medidores"."medidores_inteligentes" AS m
             INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
-                ON TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+                ON (
+                    TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                    AND m.cliente IS NOT NULL
+                    AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                )
+                OR (
+                    TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+                    AND m.serie IS NOT NULL
+                    AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                )
             WHERE TRIM(CAST(u.etapa AS TEXT)) = '2'
               AND TRIM(CAST(m.etapa AS TEXT)) = '1'
         """)
         df_u2_m1 = pd.read_sql(query_u2_m1, con=conn_aud)
 
-        query_u2_m_no2 = text(f"""
-            SELECT
-                m.fid,
-                ST_AsText(m.geom) AS geom,
-                TRIM(CAST(m.predio AS TEXT)) AS predio,
-                m.cliente AS cliente_mi,
-                u."Cliente" AS cliente_u,
-                m.serie AS serie_mi,
-                u."_Serie" AS serie_u,
-                COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
-                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
-                m.domicilio,
-                m.colonia
-            FROM "Medidores"."medidores_inteligentes" AS m
-            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
-                ON TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
-            WHERE TRIM(CAST(u.etapa AS TEXT)) = '2'
-              AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '2')
-        """)
-        df_u2_m_no2 = pd.read_sql(query_u2_m_no2, con=conn_aud)
+        # Clientes duplicados en usuarios_miaa_conmedidor y medidores_inteligentes
+        df_dup_cliente_u = pd.read_sql(
+            text("""
+                SELECT TRIM(CAST("Cliente" AS TEXT)) AS cliente,
+                       COUNT(*) AS veces_repetido,
+                       STRING_AGG(DISTINCT TRIM(CAST("Predio_Viv" AS TEXT)), ', ') AS predios_asociados,
+                       STRING_AGG(DISTINCT TRIM(CAST("_Serie" AS TEXT)), ', ') AS series_asociadas
+                FROM "Usuarios"."usuarios_miaa_conmedidor"
+                WHERE "Cliente" IS NOT NULL
+                  AND TRIM(CAST("Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                GROUP BY TRIM(CAST("Cliente" AS TEXT))
+                HAVING COUNT(*) > 1
+                ORDER BY veces_repetido DESC, cliente
+            """),
+            con=conn_aud,
+        )
 
-        # Desglose de por qué usuarios_miaa_conmedidor tiene más etapa = '1' que medidores_inteligentes
-        query_u1_sin_m = text(f"""
+        df_dup_cliente_m = pd.read_sql(
+            text("""
+                SELECT TRIM(CAST(cliente AS TEXT)) AS cliente,
+                       COUNT(*) AS veces_repetido,
+                       STRING_AGG(DISTINCT TRIM(CAST(predio AS TEXT)), ', ') AS predios_asociados,
+                       STRING_AGG(DISTINCT TRIM(CAST(serie AS TEXT)), ', ') AS series_asociadas
+                FROM "Medidores"."medidores_inteligentes"
+                WHERE cliente IS NOT NULL
+                  AND TRIM(CAST(cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                GROUP BY TRIM(CAST(cliente AS TEXT))
+                HAVING COUNT(*) > 1
+                ORDER BY veces_repetido DESC, cliente
+            """),
+            con=conn_aud,
+        )
+
+        # Series duplicadas en usuarios_miaa_conmedidor y medidores_inteligentes
+        df_dup_serie_u = pd.read_sql(
+            text("""
+                SELECT TRIM(CAST("_Serie" AS TEXT)) AS serie_medidor,
+                       COUNT(*) AS veces_repetida,
+                       COUNT(DISTINCT TRIM(CAST("Cliente" AS TEXT))) AS clientes_distintos,
+                       STRING_AGG(DISTINCT TRIM(CAST("Cliente" AS TEXT)), ', ') AS clientes,
+                       STRING_AGG(DISTINCT TRIM(CAST("Predio_Viv" AS TEXT)), ', ') AS predios
+                FROM "Usuarios"."usuarios_miaa_conmedidor"
+                WHERE "_Serie" IS NOT NULL
+                  AND TRIM(CAST("_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                GROUP BY TRIM(CAST("_Serie" AS TEXT))
+                HAVING COUNT(*) > 1
+                ORDER BY veces_repetida DESC, serie_medidor
+            """),
+            con=conn_aud,
+        )
+
+        df_dup_serie_m = pd.read_sql(
+            text("""
+                SELECT TRIM(CAST(serie AS TEXT)) AS serie_medidor,
+                       COUNT(*) AS veces_repetida,
+                       COUNT(DISTINCT TRIM(CAST(cliente AS TEXT))) AS clientes_distintos,
+                       STRING_AGG(DISTINCT TRIM(CAST(cliente AS TEXT)), ', ') AS clientes,
+                       STRING_AGG(DISTINCT TRIM(CAST(predio AS TEXT)), ', ') AS predios
+                FROM "Medidores"."medidores_inteligentes"
+                WHERE serie IS NOT NULL
+                  AND TRIM(CAST(serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                GROUP BY TRIM(CAST(serie AS TEXT))
+                HAVING COUNT(*) > 1
+                ORDER BY veces_repetida DESC, serie_medidor
+            """),
+            con=conn_aud,
+        )
+
+        # Análisis de diferencia de Etapa 1 entre usuarios_miaa_conmedidor y medidores_inteligentes
+        query_u1_sin_match_mi = text(f"""
             SELECT {cols_u_wkt}
             FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
             WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
               AND NOT EXISTS (
                   SELECT 1
                   FROM "Medidores"."medidores_inteligentes" AS m
-                  WHERE TRIM(CAST(m.predio AS TEXT)) = TRIM(CAST(u."Predio_Viv" AS TEXT))
+                  WHERE TRIM(CAST(m.etapa AS TEXT)) = '1'
+                    AND (
+                        (
+                            u."Cliente" IS NOT NULL
+                            AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                            AND TRIM(CAST(m.cliente AS TEXT)) = TRIM(CAST(u."Cliente" AS TEXT))
+                        )
+                        OR (
+                            u."_Serie" IS NOT NULL
+                            AND TRIM(CAST(u."_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                            AND TRIM(CAST(m.serie AS TEXT)) = TRIM(CAST(u."_Serie" AS TEXT))
+                        )
+                    )
               )
         """)
-        df_u1_sin_m = pd.read_sql(query_u1_sin_m, con=conn_aud)
+        df_u1_sin_match_mi = pd.read_sql(
+            query_u1_sin_match_mi, con=conn_aud
+        )
 
-        query_u1_m_distinto1 = text("""
+        query_u1_en_mi_otra_etapa = text("""
             SELECT
-                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv,
+                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
+                TRIM(CAST(m.predio AS TEXT)) AS predio_mi,
                 u."Cliente" AS cliente_u,
                 m.cliente AS cliente_mi,
                 u."_Serie" AS serie_u,
                 m.serie AS serie_mi,
-                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
+                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios,
                 COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
                 ST_AsText(m.geom) AS geom_mi
             FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
             INNER JOIN "Medidores"."medidores_inteligentes" AS m
-                ON TRIM(CAST(m.predio AS TEXT)) = TRIM(CAST(u."Predio_Viv" AS TEXT))
+                ON (
+                    TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                    AND u."Cliente" IS NOT NULL
+                    AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                )
+                OR (
+                    TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+                    AND u."_Serie" IS NOT NULL
+                    AND TRIM(CAST(u."_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                )
             WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
               AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '1')
         """)
-        df_u1_m_distinto1 = pd.read_sql(query_u1_m_distinto1, con=conn_aud)
-
-        query_u1_duplicados = text("""
-            SELECT
-                TRIM(CAST("Predio_Viv" AS TEXT)) AS predio_viv,
-                COUNT(*) AS veces_en_usuarios_etapa1
-            FROM "Usuarios"."usuarios_miaa_conmedidor"
-            WHERE TRIM(CAST(etapa AS TEXT)) = '1'
-              AND "Predio_Viv" IS NOT NULL
-              AND TRIM(CAST("Predio_Viv" AS TEXT)) != ''
-            GROUP BY TRIM(CAST("Predio_Viv" AS TEXT))
-            HAVING COUNT(*) > 1
-            ORDER BY veces_en_usuarios_etapa1 DESC
-        """)
-        df_u1_duplicados = pd.read_sql(query_u1_duplicados, con=conn_aud)
+        df_u1_en_mi_otra_etapa = pd.read_sql(
+            query_u1_en_mi_otra_etapa, con=conn_aud
+        )
 
       c_a1, c_a2, c_a3, c_a4 = st.columns(4)
       with c_a1:
@@ -2151,7 +2236,7 @@ with tab4:
             f"""
                 <div class="metric-card">
                     <div class="metric-content">
-                        <div class="metric-title">USUARIOS ETAPA 1 VS MI ETAPA 1</div>
+                        <div class="metric-title">ETAPA 1 (USUARIOS VS MI)</div>
                         <div class="metric-value" style="font-size: 16px; margin-top: 2px;">U: {total_u_e1:,} | MI: {total_mi_e1:,}</div>
                     </div>
                 </div>
@@ -2175,7 +2260,7 @@ with tab4:
           "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
       )
 
-      # Explicación directa de la diferencia de Etapa 1
+      # Explicación de Etapa 1 considerando que Predio_Viv sí puede repetirse, pero Cliente y serie no
       diferencia_e1 = total_u_e1 - total_mi_e1
       with st.container(border=True):
         st.markdown(
@@ -2183,46 +2268,123 @@ with tab4:
             " `usuarios_miaa_conmedidor` que en `medidores_inteligentes`?"
         )
         st.markdown(
+            "El campo `Predio_Viv` **sí puede repetirse** entre distintos"
+            " clientes/unidades, pero **cada `Cliente` y cada número de serie"
+            " de medidor debe ser único**.\n"
             f"- **Etapa 1 en `usuarios_miaa_conmedidor`:** **{total_u_e1:,}**\n"
             f"- **Etapa 1 en `medidores_inteligentes`:** **{total_mi_e1:,}**\n"
             f"- **Diferencia neta (`usuarios` − `medidores_inteligentes`):**"
             f" **{diferencia_e1:+,}**"
         )
         st.markdown(
-            "Las causas principales detectadas en la base de datos son:\n"
-            f"1. **Predios en `usuarios_miaa_conmedidor` con etapa `'1'` que no"
-            f" existen en `medidores_inteligentes`:** **{len(df_u1_sin_m):,}**"
-            " registros (padrón de usuarios sin registro en"
-            " `medidores_inteligentes`).\n"
-            f"2. **Predios que sí existen en `medidores_inteligentes` pero con"
-            " etapa distinta de `'1'`:**"
-            f" **{len(df_u1_m_distinto1):,}** registros.\n"
-            f"3. **Predios duplicados con etapa `'1'` dentro de"
-            f" `usuarios_miaa_conmedidor`:** **{len(df_u1_duplicados):,}**"
-            " predios repetidos."
+            "Detalle de las causas de esta diferencia:\n"
+            "1. **Registros en `usuarios_miaa_conmedidor` con etapa `'1'` sin"
+            " correspondencia en etapa `'1'` de `medidores_inteligentes` (por"
+            " `Cliente` o serie):**"
+            f" **{len(df_u1_sin_match_mi):,}** registros.\n"
+            "2. **Registros con etapa `'1'` en `usuarios_miaa_conmedidor` que"
+            " aparecen en `medidores_inteligentes` con etapa distinta de"
+            " `'1'`:**"
+            f" **{len(df_u1_en_mi_otra_etapa):,}** registros.\n"
+            "3. **Incumplimiento de unicidad de `Cliente` o número de serie**"
+            " (ver tablas de duplicados abajo)."
         )
 
-        if not df_u1_sin_m.empty:
+        if not df_u1_sin_match_mi.empty:
           st.markdown(
-              "##### 📋 Registros en `usuarios_miaa_conmedidor` (Etapa 1) que"
-              " NO existen en `medidores_inteligentes`:"
+              "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` sin"
+              " pareja en Etapa 1 de `medidores_inteligentes`:"
           )
-          st.dataframe(df_u1_sin_m, use_container_width=True, height=280)
+          st.dataframe(df_u1_sin_match_mi, use_container_width=True, height=260)
 
-        if not df_u1_m_distinto1.empty:
+        if not df_u1_en_mi_otra_etapa.empty:
           st.markdown(
-              "##### 📋 Cruce de registros con Etapa 1 en"
-              " `usuarios_miaa_conmedidor` cuya etapa en"
-              " `medidores_inteligentes` es distinta de `'1'`:"
+              "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` cuya"
+              " pareja en `medidores_inteligentes` tiene otra etapa:"
           )
-          st.dataframe(df_u1_m_distinto1, use_container_width=True, height=280)
+          st.dataframe(
+              df_u1_en_mi_otra_etapa, use_container_width=True, height=260
+          )
 
-        if not df_u1_duplicados.empty:
+      st.markdown(
+          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      )
+
+      # Control de unicidad de Cliente y serie en ambas tablas
+      with st.container(border=True):
+        st.markdown(
+            "#### 🚫 Control de Unicidad: `Cliente` Repetidos y Números de"
+            " Serie Repetidos"
+        )
+        st.markdown(
+            "Verifica que ningún número de **`Cliente`** esté repetido y que"
+            " ningún **número de serie de medidor** (`_Serie` / `serie`) se"
+            " repita o pertenezca a más de un cliente."
+        )
+
+        col_u_dup1, col_u_dup2 = st.columns(2)
+        with col_u_dup1:
           st.markdown(
-              "##### 📋 Predios duplicados con Etapa 1 en"
+              "##### 👤 `Cliente` repetidos en `usuarios_miaa_conmedidor`:"
+          )
+          if df_dup_cliente_u.empty:
+            st.success("Sin números de Cliente repetidos en usuarios.")
+          else:
+            st.warning(
+                f"Se encontraron **{len(df_dup_cliente_u):,}** números de"
+                " Cliente repetidos."
+            )
+            st.dataframe(df_dup_cliente_u, use_container_width=True, height=240)
+
+        with col_u_dup2:
+          st.markdown(
+              "##### 👤 `Cliente` repetidos en `medidores_inteligentes`:"
+          )
+          if df_dup_cliente_m.empty:
+            st.success(
+                "Sin números de Cliente repetidos en medidores_inteligentes."
+            )
+          else:
+            st.warning(
+                f"Se encontraron **{len(df_dup_cliente_m):,}** números de"
+                " Cliente repetidos."
+            )
+            st.dataframe(df_dup_cliente_m, use_container_width=True, height=240)
+
+        st.markdown(
+            "<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True
+        )
+
+        col_s_dup1, col_s_dup2 = st.columns(2)
+        with col_s_dup1:
+          st.markdown(
+              "##### 🔢 Números de Serie (`_Serie`) repetidos en"
               " `usuarios_miaa_conmedidor`:"
           )
-          st.dataframe(df_u1_duplicados, use_container_width=True, height=220)
+          if df_dup_serie_u.empty:
+            st.success("Sin números de serie repetidos en usuarios.")
+          else:
+            st.warning(
+                f"Se encontraron **{len(df_dup_serie_u):,}** números de serie"
+                " repetidos."
+            )
+            st.dataframe(df_dup_serie_u, use_container_width=True, height=240)
+
+        with col_s_dup2:
+          st.markdown(
+              "##### 🔢 Números de Serie (`serie`) repetidos en"
+              " `medidores_inteligentes`:"
+          )
+          if df_dup_serie_m.empty:
+            st.success(
+                "Sin números de serie repetidos en medidores_inteligentes."
+            )
+          else:
+            st.warning(
+                f"Se encontraron **{len(df_dup_serie_m):,}** números de serie"
+                " repetidos."
+            )
+            st.dataframe(df_dup_serie_m, use_container_width=True, height=240)
 
       st.markdown(
           "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
@@ -2277,14 +2439,6 @@ with tab4:
         )
         st.dataframe(df_u2_m1, use_container_width=True, height=300)
 
-      if not df_u2_m_no2.empty and len(df_u2_m_no2) != len(df_u2_m1):
-        st.markdown(
-            "##### ℹ️ Otros casos con `etapa = '2'` en"
-            " `usuarios_miaa_conmedidor` y etapa distinta de `'2'` en"
-            " `medidores_inteligentes`:"
-        )
-        st.dataframe(df_u2_m_no2, use_container_width=True, height=260)
-
     except Exception as e:
       st.error(f"Error al ejecutar la auditoría en la pestaña 4: {e}")
 
@@ -2300,7 +2454,7 @@ with tab4:
     )
     confirmar_alinear_etapa = st.checkbox(
         "⚠️ Confirmo que deseo actualizar `etapa = '2'` en"
-        " `medidores_inteligentes` para los predios que ya están en"
+        " `medidores_inteligentes` para los registros que ya están en"
         " `etapa = '2'` en `usuarios_miaa_conmedidor` y en `etapa = '1'` en"
         " `medidores_inteligentes`",
         key="chk_confirmar_alinear_u2_m1",
@@ -2323,7 +2477,18 @@ with tab4:
                         UPDATE "Medidores"."medidores_inteligentes" AS m
                         SET etapa = '2'
                         FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                        WHERE TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+                        WHERE (
+                            (
+                                TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                                AND m.cliente IS NOT NULL
+                                AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                            )
+                            OR (
+                                TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+                                AND m.serie IS NOT NULL
+                                AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+                            )
+                        )
                           AND TRIM(CAST(u.etapa AS TEXT)) = '2'
                           AND TRIM(CAST(m.etapa AS TEXT)) = '1'
                     """)
