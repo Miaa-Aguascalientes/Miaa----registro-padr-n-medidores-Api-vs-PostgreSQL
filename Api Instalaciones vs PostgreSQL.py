@@ -1815,7 +1815,30 @@ with tab3:
       try:
         engine_pg = obtener_motor_postgres()
         query_no_cruzados = text("""
-                    SELECT m.* 
+                    SELECT
+                        m.fid,
+                        ST_AsText(m.geom) AS geom,
+                        m.predio,
+                        m.cliente,
+                        m.serie,
+                        m.fecha_lev,
+                        m.domicilio,
+                        m.colonia,
+                        m.accesible,
+                        m.en_columpi,
+                        m.estatus,
+                        m.marca,
+                        m.modelo,
+                        m.diametro_m,
+                        m.observacio,
+                        m.nom_sup,
+                        m.ult_editor,
+                        m.fecha_act,
+                        m."nivel tarifario",
+                        m."tipo de giro",
+                        m."primer instalación",
+                        m.obs,
+                        m.etapa
                     FROM "Medidores"."medidores_inteligentes" AS m
                     WHERE NOT EXISTS (
                         SELECT 1 
