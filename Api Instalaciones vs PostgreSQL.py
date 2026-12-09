@@ -248,17 +248,21 @@ def _expresion_select_casteada(col_name, pg_type, alias="s"):
 
 
 def calcular_candidatos_sheets_etapa2(engine_pg):
-  """Descarga la hoja etapa2 (gid=1668332296) y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor.
+  """Descarga la hoja etapa2 (gid=1668332296) y prepara todos los registros válidos para INSERT o UPDATE en usuarios_miaa_conmedidor.
 
-  Permite que se repita Cliente si Predio_Viv es distinto (evitando duplicar la misma pareja Cliente+Predio_Viv o _Serie ya existente).
+  No bloquea registros por ya existir en PostgreSQL: permite insertar nuevos y actualizar existentes
+  (incluso si se repite Cliente con Predio_Viv distinto).
   """
   df_s2 = pd.read_csv(SHEET_ETAPA2_URL)
   if df_s2.empty:
     return {
         "total_hoja": 0,
         "candidatos": 0,
+        "nuevos_estimados": 0,
+        "existentes_a_actualizar": 0,
         "omitidos_existentes_o_duplicados": 0,
         "df_insertar": pd.DataFrame(),
+        "cols_pg_tabla": set(),
         "tipos_pg_tabla": {},
     }
 
@@ -314,6 +318,9 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
     )
 
   pares_existentes = set()
+  clientes_existentes = set()
+  series_existentes = set()
+
   for _, r_ex in df_exist.iterrows():
     c_e = (
         str(r_ex["cli_ex"]).strip()
@@ -325,18 +332,26 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
         if r_ex["pred_ex"] is not None and pd.notna(r_ex["pred_ex"])
         else ""
     )
+    s_e = (
+        str(r_ex["ser_ex"]).strip()
+        if r_ex["ser_ex"] is not None and pd.notna(r_ex["ser_ex"])
+        else ""
+    )
     c_e_k = c_e.lower()
     p_e_k = p_e.lower()
+    s_e_k = s_e.lower()
+
     if c_e_k not in invalidos or p_e_k not in invalidos:
       pares_existentes.add((c_e_k, p_e_k))
+    if c_e_k not in invalidos:
+      clientes_existentes.add(c_e_k)
+    if s_e_k not in invalidos:
+      series_existentes.add(s_e_k)
 
-  set_ser_ex = set(
-      df_exist["ser_ex"][~df_exist["ser_ex"].str.lower().isin(invalidos)].dropna()
-  )
-
-  vistos_pares_lote = set()
-  vistos_ser_lote = set()
-  filas_a_insertar = []
+  vistos_fila_lote = set()
+  filas_a_procesar = []
+  nuevos_estimados = 0
+  existentes_a_actualizar = 0
   ahora_mx = datetime.now(ZONA_MEXICO)
 
   for _, row in df_s2.iterrows():
@@ -361,19 +376,28 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
     if not tiene_cli and not tiene_pred and not tiene_ser:
       continue
 
-    par_actual = (cli_key, pred_key)
-    if (tiene_cli or tiene_pred) and (
-        par_actual in pares_existentes or par_actual in vistos_pares_lote
-    ):
+    # Evitar solo filas idénticas repetidas exactamente en la misma hoja
+    clave_lote = (
+        cli_key if tiene_cli else "",
+        pred_key if tiene_pred else "",
+        ser_key if tiene_ser else "",
+    )
+    if clave_lote in vistos_fila_lote:
       continue
+    vistos_fila_lote.add(clave_lote)
 
-    if tiene_ser and (ser_val in set_ser_ex or ser_val in vistos_ser_lote):
-      continue
+    ya_existe = False
+    if (tiene_cli or tiene_pred) and (cli_key, pred_key) in pares_existentes:
+      ya_existe = True
+    elif tiene_cli and not tiene_pred and cli_key in clientes_existentes:
+      ya_existe = True
+    elif tiene_ser and ser_key in series_existentes:
+      ya_existe = True
 
-    if tiene_cli or tiene_pred:
-      vistos_pares_lote.add(par_actual)
-    if tiene_ser:
-      vistos_ser_lote.add(ser_val)
+    if ya_existe:
+      existentes_a_actualizar += 1
+    else:
+      nuevos_estimados += 1
 
     etapa_val = (
         str(row[c_etapa]).strip()
@@ -426,9 +450,11 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
       elif g_str.lower().startswith("01"):
         item["geom_hex"] = g_str
 
-    filas_a_insertar.append(item)
+    filas_a_procesar.append(item)
 
-  df_ins = pd.DataFrame(filas_a_insertar) if filas_a_insertar else pd.DataFrame()
+  df_ins = (
+      pd.DataFrame(filas_a_procesar) if filas_a_procesar else pd.DataFrame()
+  )
   total_hoja = len(df_s2)
   candidatos = len(df_ins)
   omitidos = max(0, total_hoja - candidatos)
@@ -436,11 +462,168 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
   return {
       "total_hoja": total_hoja,
       "candidatos": candidatos,
+      "nuevos_estimados": nuevos_estimados,
+      "existentes_a_actualizar": existentes_a_actualizar,
       "omitidos_existentes_o_duplicados": omitidos,
       "df_insertar": df_ins,
       "cols_pg_tabla": cols_pg_tabla,
       "tipos_pg_tabla": tipos_pg_tabla,
   }
+
+
+def guardar_o_actualizar_sheets_etapa2(engine_pg, df_ins, cols_pg_tabla, tipos_pg_tabla):
+  """Inserta registros nuevos y actualiza existentes en Usuarios.usuarios_miaa_conmedidor desde la tabla staging."""
+  df_work = df_ins.copy()
+  for col_tmp in df_work.columns:
+    if col_tmp not in ("geom_wkt", "geom_hex"):
+      df_work[col_tmp] = df_work[col_tmp].where(pd.notna(df_work[col_tmp]), None)
+
+  df_work.to_sql(
+      "_staging_sheets_etapa2_insert",
+      con=engine_pg,
+      schema="Usuarios",
+      if_exists="replace",
+      index=False,
+      chunksize=2000,
+  )
+
+  cols_destino = [
+      c for c in df_work.columns if c in cols_pg_tabla and c != "geom"
+  ]
+  tiene_geom_wkt = (
+      "geom_wkt" in df_work.columns and "geom" in cols_pg_tabla
+  )
+  tiene_geom_hex = (
+      "geom_hex" in df_work.columns and "geom" in cols_pg_tabla
+  )
+
+  dest_list = [f'"{c}"' for c in cols_destino]
+  sel_list = [
+      _expresion_select_casteada(c, tipos_pg_tabla.get(c, "text"), alias="s")
+      for c in cols_destino
+  ]
+
+  if tiene_geom_wkt or tiene_geom_hex:
+    dest_list.append('"geom"')
+    if tiene_geom_wkt and tiene_geom_hex:
+      sel_list.append("""
+          CASE
+              WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != ''
+                  THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT)))
+              WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != ''
+                  THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), 'hex'))
+              ELSE NULL
+          END
+      """)
+    elif tiene_geom_wkt:
+      sel_list.append("""
+          CASE
+              WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != ''
+                  THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT)))
+              ELSE NULL
+          END
+      """)
+    else:
+      sel_list.append("""
+          CASE
+              WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != ''
+                  THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), 'hex'))
+              ELSE NULL
+          END
+      """)
+
+  cols_a_actualizar = [
+      c for c in cols_destino if c not in ("Cliente", "Predio_Viv")
+  ]
+  if "Predio_Viv" in cols_destino:
+    cols_a_actualizar.append("Predio_Viv")
+  if "Cliente" in cols_destino:
+    cols_a_actualizar.append("Cliente")
+  if tiene_geom_wkt or tiene_geom_hex:
+    cols_a_actualizar.append("geom")
+
+  set_update_list = [f'"{c}" = EXCLUDED."{c}"' for c in cols_a_actualizar]
+  set_update_sql = ", ".join(set_update_list) if set_update_list else 'etapa = EXCLUDED.etapa'
+
+  with engine_pg.connect() as conn_ins:
+    # 1) Actualizar registros existentes por (Cliente, Predio_Viv) si hay Predio_Viv
+    actualizados_total = 0
+    if cols_a_actualizar and "Cliente" in cols_destino and "Predio_Viv" in cols_destino:
+      set_direct_list = []
+      for c in cols_a_actualizar:
+        if c == "geom":
+          geom_expr = (
+              'CASE WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != \'\''
+              ' THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT)))'
+              ' WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != \'\''
+              ' THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), \'hex\'))'
+              ' ELSE u."geom" END'
+              if (tiene_geom_wkt and tiene_geom_hex)
+              else (
+                  'CASE WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != \'\''
+                  ' THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT))) ELSE u."geom" END'
+                  if tiene_geom_wkt
+                  else 'CASE WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != \'\''
+                  ' THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), \'hex\')) ELSE u."geom" END'
+              )
+          )
+          set_direct_list.append(f'"geom" = {geom_expr}')
+        else:
+          cast_expr = _expresion_select_casteada(
+              c, tipos_pg_tabla.get(c, "text"), alias="s"
+          )
+          set_direct_list.append(f'"{c}" = COALESCE({cast_expr}, u."{c}")')
+
+      query_upd_par = text(f"""
+          UPDATE "Usuarios"."usuarios_miaa_conmedidor" AS u
+          SET {", ".join(set_direct_list)}
+          FROM "Usuarios"."_staging_sheets_etapa2_insert" AS s
+          WHERE s."Predio_Viv" IS NOT NULL
+            AND TRIM(CAST(s."Predio_Viv" AS TEXT)) != ''
+            AND LOWER(TRIM(CAST(u."Cliente" AS TEXT))) = LOWER(TRIM(CAST(s."Cliente" AS TEXT)))
+            AND LOWER(TRIM(CAST(u."Predio_Viv" AS TEXT))) = LOWER(TRIM(CAST(s."Predio_Viv" AS TEXT)))
+      """)
+      res_upd_par = conn_ins.execute(query_upd_par)
+      actualizados_total += (
+          res_upd_par.rowcount if hasattr(res_upd_par, "rowcount") else 0
+      )
+
+      # 2) Insertar los que no existían por (Cliente, Predio_Viv)
+      query_ins_new = text(f"""
+          INSERT INTO "Usuarios"."usuarios_miaa_conmedidor" ({", ".join(dest_list)})
+          SELECT {", ".join(sel_list)}
+          FROM "Usuarios"."_staging_sheets_etapa2_insert" AS s
+          WHERE NOT EXISTS (
+              SELECT 1
+              FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+              WHERE LOWER(TRIM(CAST(u."Cliente" AS TEXT))) = LOWER(TRIM(CAST(s."Cliente" AS TEXT)))
+                AND LOWER(TRIM(CAST(u."Predio_Viv" AS TEXT))) = LOWER(TRIM(CAST(s."Predio_Viv" AS TEXT)))
+                AND s."Predio_Viv" IS NOT NULL
+                AND TRIM(CAST(s."Predio_Viv" AS TEXT)) != ''
+          )
+      """)
+      res_ins = conn_ins.execute(query_ins_new)
+      insertados_total = (
+          res_ins.rowcount if hasattr(res_ins, "rowcount") else len(df_work)
+      )
+    else:
+      query_ins = text(f"""
+          INSERT INTO "Usuarios"."usuarios_miaa_conmedidor" ({", ".join(dest_list)})
+          SELECT {", ".join(sel_list)}
+          FROM "Usuarios"."_staging_sheets_etapa2_insert" AS s
+      """)
+      res_ins = conn_ins.execute(query_ins)
+      insertados_total = (
+          res_ins.rowcount if hasattr(res_ins, "rowcount") else len(df_work)
+      )
+
+    conn_ins.commit()
+    conn_ins.execute(
+        text('DROP TABLE IF EXISTS "Usuarios"."_staging_sheets_etapa2_insert"')
+    )
+    conn_ins.commit()
+
+  return insertados_total, actualizados_total
 
 
 @st.cache_data(ttl=600)
@@ -1808,47 +1991,50 @@ with tab3:
   st.markdown(
       "Desde aquí puedes gestionar y actualizar de forma masiva los campos"
       " requeridos de la tabla `medidores_inteligentes` dentro del esquema"
-      " `Medidores` en tu base de datos PostgreSQL, e insertar registros desde"
-      " Google Sheets (`etapa2`) hacia `usuarios_miaa_conmedidor`."
+      " `Medidores` en tu base de datos PostgreSQL, e insertar o actualizar"
+      " registros desde Google Sheets (`etapa2`) hacia"
+      " `usuarios_miaa_conmedidor`."
   )
 
   # ==========================================
-  # SECCIÓN 0: INSERTAR REGISTROS DE SHEETS ETAPA2 A USUARIOS_MIAA_CONMEDIDOR
+  # SECCIÓN 0: INSERTAR / ACTUALIZAR REGISTROS DE SHEETS ETAPA2 A USUARIOS_MIAA_CONMEDIDOR
   # ==========================================
   if "preview_sheets_etapa2" not in st.session_state:
     st.session_state.preview_sheets_etapa2 = None
 
   with st.container(border=True):
     st.markdown(
-        "#### 📥 Insertar Registros de Google Sheets (`etapa2`) a"
+        "#### 📥 Insertar o Actualizar Registros de Google Sheets (`etapa2`) a"
         " `usuarios_miaa_conmedidor`"
     )
     st.markdown(
-        "Primero consulta cuántos registros nuevos de la hoja **`etapa2`** se"
-        " pueden insertar en `\"Usuarios\".\"usuarios_miaa_conmedidor\"`"
-        " (permitiendo que se repita `Cliente` o `_Serie` si tienen un"
-        " `Predio_Viv` distinto y no duplican exactamente la misma pareja"
-        " `Cliente` + `Predio_Viv` ni una serie ya registrada), y después"
-        " decide si deseas insertarlos."
+        "Primero consulta cuántos registros de la hoja **`etapa2`** están"
+        " listos para insertarse o actualizarse en"
+        ' `"Usuarios"."usuarios_miaa_conmedidor"` (permitiendo `Cliente`'
+        " repetido con `Predio_Viv` distinto y actualizando los demás campos"
+        " si el registro ya existe), y después decide si deseas aplicarlos."
     )
 
     if st.button(
-        "1. Calcular cuántos registros de Sheets (etapa2) se pueden insertar",
+        "1. Calcular cuántos registros de Sheets (etapa2) se pueden insertar o"
+        " actualizar",
         key="btn_calcular_sheets_etapa2",
         use_container_width=True,
     ):
       try:
         agregar_log(
-            "🔎 [SHEETS ETAPA2] Calculando registros candidatos a insertar"
-            " en usuarios_miaa_conmedidor...",
+            "🔎 [SHEETS ETAPA2] Calculando registros candidatos a insertar o"
+            " actualizar en usuarios_miaa_conmedidor...",
             consola_placeholder=consola_placeholder,
         )
         engine_pg = obtener_motor_postgres()
         res_calc = calcular_candidatos_sheets_etapa2(engine_pg)
         st.session_state.preview_sheets_etapa2 = res_calc
         agregar_log(
-            f"📊 [SHEETS ETAPA2] Hoja: {res_calc['total_hoja']:,} | Nuevos a"
-            f" insertar: {res_calc['candidatos']:,} | Omitidos:"
+            f"📊 [SHEETS ETAPA2] Hoja: {res_calc['total_hoja']:,} | A procesar:"
+            f" {res_calc['candidatos']:,} (Nuevos:"
+            f" {res_calc['nuevos_estimados']:,}, Existentes a actualizar:"
+            f" {res_calc['existentes_a_actualizar']:,}) | Omitidos:"
             f" {res_calc['omitidos_existentes_o_duplicados']:,}.",
             consola_placeholder=consola_placeholder,
         )
@@ -1879,8 +2065,8 @@ with tab3:
             f"""
                 <div class="metric-card">
                     <div class="metric-content">
-                        <div class="metric-title">NUEVOS LISTOS PARA INSERTAR</div>
-                        <div class="metric-value">{prev_s2['candidatos']:,}</div>
+                        <div class="metric-title">LISTOS (INSERTAR / ACTUALIZAR)</div>
+                        <div class="metric-value" style="font-size: 16px; margin-top: 2px;">Total: {prev_s2['candidatos']:,} (N:{prev_s2.get('nuevos_estimados', 0):,} / A:{prev_s2.get('existentes_a_actualizar', 0):,})</div>
                     </div>
                 </div>
             """,
@@ -1891,7 +2077,7 @@ with tab3:
             f"""
                 <div class="metric-card">
                     <div class="metric-content">
-                        <div class="metric-title">OMITIDOS (EXISTENTES / INVÁLIDOS)</div>
+                        <div class="metric-title">OMITIDOS (VACÍOS / DUPL. HOJA)</div>
                         <div class="metric-value">{prev_s2['omitidos_existentes_o_duplicados']:,}</div>
                     </div>
                 </div>
@@ -1905,21 +2091,22 @@ with tab3:
 
       if prev_s2["candidatos"] > 0:
         st.info(
-            f"Se pueden insertar **{prev_s2['candidatos']:,}** registros en"
-            " `usuarios_miaa_conmedidor`."
+            f"Hay **{prev_s2['candidatos']:,}** registros listos para"
+            " insertar o actualizar en `usuarios_miaa_conmedidor`."
         )
         st.dataframe(
             prev_s2["df_insertar"], use_container_width=True, height=240
         )
 
         confirmar_insert_etapa2 = st.checkbox(
-            f"⚠️ Confirmo que deseo insertar estos {prev_s2['candidatos']:,}"
-            " registros nuevos en `usuarios_miaa_conmedidor`",
+            f"⚠️ Confirmo que deseo insertar y actualizar estos"
+            f" {prev_s2['candidatos']:,} registros en"
+            " `usuarios_miaa_conmedidor`",
             key="chk_confirmar_insert_sheets_etapa2",
         )
 
         if st.button(
-            f"2. Insertar {prev_s2['candidatos']:,} Registros en"
+            f"2. Insertar / Actualizar {prev_s2['candidatos']:,} Registros en"
             " usuarios_miaa_conmedidor",
             type="primary",
             key="btn_insert_sheets_etapa2",
@@ -1928,109 +2115,26 @@ with tab3:
           if not confirmar_insert_etapa2:
             st.error(
                 "Debes marcar la casilla de confirmación para ejecutar la"
-                " inserción."
+                " inserción/actualización."
             )
           else:
             try:
               engine_pg = obtener_motor_postgres()
-              df_ins = prev_s2["df_insertar"].copy()
-              cols_pg_tabla = prev_s2["cols_pg_tabla"]
-              tipos_pg_tabla = prev_s2.get("tipos_pg_tabla", {})
-
-              for col_tmp in df_ins.columns:
-                if col_tmp not in ("geom_wkt", "geom_hex"):
-                  df_ins[col_tmp] = df_ins[col_tmp].where(
-                      pd.notna(df_ins[col_tmp]), None
-                  )
-
-              df_ins.to_sql(
-                  "_staging_sheets_etapa2_insert",
-                  con=engine_pg,
-                  schema="Usuarios",
-                  if_exists="replace",
-                  index=False,
-                  chunksize=2000,
+              insertados, actualizados = guardar_o_actualizar_sheets_etapa2(
+                  engine_pg,
+                  prev_s2["df_insertar"],
+                  prev_s2["cols_pg_tabla"],
+                  prev_s2.get("tipos_pg_tabla", {}),
               )
-
-              cols_destino = [
-                  c
-                  for c in df_ins.columns
-                  if c in cols_pg_tabla and c != "geom"
-              ]
-              tiene_geom_wkt = (
-                  "geom_wkt" in df_ins.columns and "geom" in cols_pg_tabla
-              )
-              tiene_geom_hex = (
-                  "geom_hex" in df_ins.columns and "geom" in cols_pg_tabla
-              )
-
-              dest_list = [f'"{c}"' for c in cols_destino]
-              sel_list = [
-                  _expresion_select_casteada(
-                      c, tipos_pg_tabla.get(c, "text"), alias="s"
-                  )
-                  for c in cols_destino
-              ]
-
-              if tiene_geom_wkt or tiene_geom_hex:
-                dest_list.append('"geom"')
-                if tiene_geom_wkt and tiene_geom_hex:
-                  sel_list.append("""
-                      CASE
-                          WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != ''
-                              THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT)))
-                          WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != ''
-                              THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), 'hex'))
-                          ELSE NULL
-                      END
-                  """)
-                elif tiene_geom_wkt:
-                  sel_list.append("""
-                      CASE
-                          WHEN s."geom_wkt" IS NOT NULL AND TRIM(CAST(s."geom_wkt" AS TEXT)) != ''
-                              THEN ST_GeomFromText(TRIM(CAST(s."geom_wkt" AS TEXT)))
-                          ELSE NULL
-                      END
-                  """)
-                else:
-                  sel_list.append("""
-                      CASE
-                          WHEN s."geom_hex" IS NOT NULL AND TRIM(CAST(s."geom_hex" AS TEXT)) != ''
-                              THEN ST_GeomFromWKB(decode(TRIM(CAST(s."geom_hex" AS TEXT)), 'hex'))
-                          ELSE NULL
-                      END
-                  """)
-
-              query_ins = text(f"""
-                  INSERT INTO "Usuarios"."usuarios_miaa_conmedidor" ({", ".join(dest_list)})
-                  SELECT {", ".join(sel_list)}
-                  FROM "Usuarios"."_staging_sheets_etapa2_insert" AS s
-              """)
-
-              with engine_pg.connect() as conn_ins:
-                res_ins = conn_ins.execute(query_ins)
-                conn_ins.commit()
-                insertados = (
-                    res_ins.rowcount
-                    if hasattr(res_ins, "rowcount")
-                    else len(df_ins)
-                )
-                conn_ins.execute(
-                    text(
-                        'DROP TABLE IF EXISTS'
-                        ' "Usuarios"."_staging_sheets_etapa2_insert"'
-                    )
-                )
-                conn_ins.commit()
 
               agregar_log(
-                  f"✅ [SHEETS ETAPA2] Se insertaron {insertados:,} registros"
-                  " nuevos en usuarios_miaa_conmedidor.",
+                  f"✅ [SHEETS ETAPA2] Insertados: {insertados:,} | Actualizados:"
+                  f" {actualizados:,} en usuarios_miaa_conmedidor.",
                   consola_placeholder=consola_placeholder,
               )
               st.success(
-                  f"¡Se insertaron **{insertados:,}** registros desde Google"
-                  " Sheets (`etapa2`) hacia `usuarios_miaa_conmedidor`!"
+                  f"¡Proceso completado! Insertados: **{insertados:,}** | Actualizados:"
+                  f" **{actualizados:,}** en `usuarios_miaa_conmedidor`."
               )
               st.session_state.preview_sheets_etapa2 = None
               st.cache_data.clear()
@@ -2038,7 +2142,7 @@ with tab3:
 
             except Exception as e:
               st.error(
-                  "Error al insertar registros desde Google Sheets"
+                  "Error al insertar/actualizar registros desde Google Sheets"
                   f" (`etapa2`): {e}"
               )
               agregar_log(
@@ -2047,7 +2151,8 @@ with tab3:
               )
       else:
         st.info(
-            "No hay registros nuevos para insertar desde la hoja `etapa2`."
+            "No hay registros válidos para insertar o actualizar desde la hoja"
+            " `etapa2`."
         )
 
   st.markdown(
