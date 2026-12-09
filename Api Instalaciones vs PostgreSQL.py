@@ -136,6 +136,13 @@ def agregar_log(mensaje, consola_placeholder=None):
 BASE_URL = "https://prelec.miaa.mx"
 URL_LOGIN_CORRECTA = "/auth/login"
 URL_INSTALACIONES = "https://prelec.miaa.mx/msvc-tecnica/medidores/instalaciones"
+SHEET_ID_PRINCIPAL = "1Ovj2DZ19Y8H4BtamnVwB71c2dyHC3dyVmau-tMbWre8"
+SHEET_ETAPA1_URL = (
+    f"https://docs.google.com/spreadsheets/d/{SHEET_ID_PRINCIPAL}/export?format=csv&gid=632917467"
+)
+SHEET_ETAPA2_URL = (
+    f"https://docs.google.com/spreadsheets/d/{SHEET_ID_PRINCIPAL}/gviz/tq?tqx=out:csv&sheet=etapa2"
+)
 
 
 def obtener_motor_postgres():
@@ -188,6 +195,185 @@ def obtener_columnas_tabla(engine_pg, schema, table):
             query_cols, {"schema": schema, "table": table}
         ).fetchall()
     ]
+
+
+def calcular_candidatos_sheets_etapa2(engine_pg):
+  """Descarga la hoja etapa2 y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor."""
+  df_s2 = pd.read_csv(SHEET_ETAPA2_URL)
+  if df_s2.empty:
+    return {
+        "total_hoja": 0,
+        "candidatos": 0,
+        "omitidos_existentes_o_duplicados": 0,
+        "df_insertar": pd.DataFrame(),
+    }
+
+  df_s2.columns = [str(c).strip() for c in df_s2.columns]
+  lower_map = {c.lower(): c for c in df_s2.columns}
+
+  def pick_col(*candidates):
+    for cand in candidates:
+      if cand in df_s2.columns:
+        return cand
+      if cand.lower() in lower_map:
+        return lower_map[cand.lower()]
+    return None
+
+  c_cli = pick_col("Cliente", "cliente", "numeroCliente", "numero_cliente")
+  c_pred = pick_col("Predio_Viv", "predio_viv", "predio", "Predio")
+  c_ser = pick_col("_Serie", "_serie", "serie", "Serie")
+  c_col = pick_col("_Colonia", "_colonia", "colonia", "Colonia")
+  c_dom = pick_col("_Domicilio", "_domicilio", "domicilio", "Domicilio")
+  c_inst = pick_col(
+      "_Instalador", "_instalador", "instalador", "usuarioNombre"
+  )
+  c_tipo = pick_col("_Tipo_instalador", "_tipo_instalador", "tipo_instalador")
+  c_lec = pick_col(
+      "_Lectura_actual", "_lectura_actual", "lecturaActual", "lectura"
+  )
+  c_freg = pick_col("_Fecha_registro", "_fecha_registro", "fechaRegistro")
+  c_fins = pick_col(
+      "_Fecha_instalacion",
+      "_fecha_instalacion",
+      "fechaInstalacion",
+      "fecha_lev",
+  )
+  c_etapa = pick_col("etapa", "Etapa")
+  c_geom = pick_col("geom", "Geom", "wkt", "WKT")
+
+  invalidos = {"", "none", "nan", "null", "0"}
+  cols_pg_tabla = set(
+      obtener_columnas_tabla(engine_pg, "Usuarios", "usuarios_miaa_conmedidor")
+  )
+
+  with engine_pg.connect() as conn_s2:
+    df_exist = pd.read_sql(
+        text("""
+            SELECT
+                TRIM(CAST("Cliente" AS TEXT)) AS cli_ex,
+                TRIM(CAST("_Serie" AS TEXT)) AS ser_ex
+            FROM "Usuarios"."usuarios_miaa_conmedidor"
+        """),
+        con=conn_s2,
+    )
+
+  set_cli_ex = set(
+      df_exist["cli_ex"][~df_exist["cli_ex"].str.lower().isin(invalidos)].dropna()
+  )
+  set_ser_ex = set(
+      df_exist["ser_ex"][~df_exist["ser_ex"].str.lower().isin(invalidos)].dropna()
+  )
+
+  vistos_cli_lote = set()
+  vistos_ser_lote = set()
+  filas_a_insertar = []
+  ahora_mx = datetime.now(ZONA_MEXICO)
+
+  for _, row in df_s2.iterrows():
+    cli_val = (
+        str(row[c_cli]).strip() if c_cli and pd.notna(row[c_cli]) else ""
+    )
+    ser_val = (
+        str(row[c_ser]).strip() if c_ser and pd.notna(row[c_ser]) else ""
+    )
+    pred_val = (
+        str(row[c_pred]).strip() if c_pred and pd.notna(row[c_pred]) else ""
+    )
+
+    cli_key = cli_val.lower()
+    ser_key = ser_val.lower()
+
+    if cli_key in invalidos and ser_key in invalidos:
+      continue
+    if cli_key and cli_key not in invalidos and (
+        cli_val in set_cli_ex or cli_val in vistos_cli_lote
+    ):
+      continue
+    if ser_key and ser_key not in invalidos and (
+        ser_val in set_ser_ex or ser_val in vistos_ser_lote
+    ):
+      continue
+
+    if cli_key and cli_key not in invalidos:
+      vistos_cli_lote.add(cli_val)
+    if ser_key and ser_key not in invalidos:
+      vistos_ser_lote.add(ser_val)
+
+    etapa_val = (
+        str(row[c_etapa]).strip()
+        if c_etapa
+        and pd.notna(row[c_etapa])
+        and str(row[c_etapa]).strip() != ""
+        else "2"
+    )
+
+    item = {}
+    if "Cliente" in cols_pg_tabla:
+      item["Cliente"] = (
+          int(float(cli_val))
+          if cli_val.replace(".", "", 1).isdigit()
+          else (cli_val if cli_val else None)
+      )
+    if "Predio_Viv" in cols_pg_tabla:
+      item["Predio_Viv"] = pred_val if pred_val else None
+    if "_Serie" in cols_pg_tabla:
+      item["_Serie"] = ser_val if ser_val else None
+    if "_Colonia" in cols_pg_tabla and c_col:
+      item["_Colonia"] = (
+          str(row[c_col]).strip() if pd.notna(row[c_col]) else None
+      )
+    if "_Domicilio" in cols_pg_tabla and c_dom:
+      item["_Domicilio"] = (
+          str(row[c_dom]).strip() if pd.notna(row[c_dom]) else None
+      )
+    if "_Instalador" in cols_pg_tabla and c_inst:
+      item["_Instalador"] = (
+          str(row[c_inst]).strip() if pd.notna(row[c_inst]) else None
+      )
+    if "_Tipo_instalador" in cols_pg_tabla and c_tipo:
+      item["_Tipo_instalador"] = (
+          str(row[c_tipo]).strip() if pd.notna(row[c_tipo]) else None
+      )
+    if "_Lectura_actual" in cols_pg_tabla and c_lec:
+      try:
+        item["_Lectura_actual"] = (
+            float(row[c_lec]) if pd.notna(row[c_lec]) else None
+        )
+      except Exception:
+        item["_Lectura_actual"] = None
+    if "_Fecha_registro" in cols_pg_tabla and c_freg:
+      item["_Fecha_registro"] = (
+          str(row[c_freg]).strip() if pd.notna(row[c_freg]) else None
+      )
+    if "_Fecha_instalacion" in cols_pg_tabla and c_fins:
+      item["_Fecha_instalacion"] = (
+          str(row[c_fins]).strip() if pd.notna(row[c_fins]) else None
+      )
+    if "_Ultima_actualizacion" in cols_pg_tabla:
+      item["_Ultima_actualizacion"] = ahora_mx
+    if "etapa" in cols_pg_tabla:
+      item["etapa"] = etapa_val
+    if "geom" in cols_pg_tabla and c_geom and pd.notna(row[c_geom]):
+      g_str = str(row[c_geom]).strip()
+      if g_str.upper().startswith(("POINT", "SRID=")):
+        item["geom_wkt"] = g_str
+      elif g_str.lower().startswith("01"):
+        item["geom_hex"] = g_str
+
+    filas_a_insertar.append(item)
+
+  df_ins = pd.DataFrame(filas_a_insertar) if filas_a_insertar else pd.DataFrame()
+  total_hoja = len(df_s2)
+  candidatos = len(df_ins)
+  omitidos = max(0, total_hoja - candidatos)
+
+  return {
+      "total_hoja": total_hoja,
+      "candidatos": candidatos,
+      "omitidos_existentes_o_duplicados": omitidos,
+      "df_insertar": df_ins,
+      "cols_pg_tabla": cols_pg_tabla,
+  }
 
 
 @st.cache_data(ttl=600)
@@ -1562,238 +1748,125 @@ with tab3:
   # ==========================================
   # SECCIÓN 0: INSERTAR REGISTROS DE SHEETS ETAPA2 A USUARIOS_MIAA_CONMEDIDOR
   # ==========================================
+  if "preview_sheets_etapa2" not in st.session_state:
+    st.session_state.preview_sheets_etapa2 = None
+
   with st.container(border=True):
     st.markdown(
         "#### 📥 Insertar Registros de Google Sheets (`etapa2`) a"
         " `usuarios_miaa_conmedidor`"
     )
     st.markdown(
-        "Descarga los registros desde Google Sheets (hoja **`etapa2`**) e"
-        " inserta en `\"Usuarios\".\"usuarios_miaa_conmedidor\"` aquellos"
-        " registros cuyo **`Cliente`** y **`_Serie`** aún no existan en la"
-        " tabla (permitiendo que `Predio_Viv` pueda repetirse en distintas"
-        " unidades/clientes)."
-    )
-
-    gid_etapa2 = st.text_input(
-        "GID de la hoja `etapa2` en Google Sheets",
-        value="0",
-        key="txt_gid_sheets_etapa2",
-    )
-    confirmar_insert_etapa2 = st.checkbox(
-        "⚠️ Confirmo que deseo insertar los registros nuevos de Google Sheets"
-        " (`etapa2`) en `usuarios_miaa_conmedidor`",
-        key="chk_confirmar_insert_sheets_etapa2",
+        "Primero consulta cuántos registros nuevos de la hoja **`etapa2`** se"
+        " pueden insertar en `\"Usuarios\".\"usuarios_miaa_conmedidor\"` sin"
+        " repetir `Cliente` ni `_Serie` (permitiendo que `Predio_Viv` se"
+        " repita), y después decide si deseas insertarlos."
     )
 
     if st.button(
-        "Insertar Registros de Sheets (etapa2) a usuarios_miaa_conmedidor",
-        type="primary",
-        key="btn_insert_sheets_etapa2",
+        "1. Calcular cuántos registros de Sheets (etapa2) se pueden insertar",
+        key="btn_calcular_sheets_etapa2",
         use_container_width=True,
     ):
-      if not confirmar_insert_etapa2:
-        st.error(
-            "Debes marcar la casilla de confirmación para ejecutar la"
-            " inserción."
+      try:
+        agregar_log(
+            "🔎 [SHEETS ETAPA2] Calculando registros candidatos a insertar"
+            " en usuarios_miaa_conmedidor...",
+            consola_placeholder=consola_placeholder,
         )
-      else:
-        try:
-          sheet_etapa2_url = (
-              "https://docs.google.com/spreadsheets/d/1Ovj2DZ19Y8H4BtamnVwB71c2dyHC3dyVmau-tMbWre8/export?format=csv&gid="
-              f"{gid_etapa2.strip()}"
-          )
-          agregar_log(
-              "📥 [SHEETS ETAPA2] Descargando registros desde Google Sheets"
-              f" (gid={gid_etapa2.strip()})...",
-              consola_placeholder=consola_placeholder,
-          )
-          df_s2 = pd.read_csv(sheet_etapa2_url)
+        engine_pg = obtener_motor_postgres()
+        res_calc = calcular_candidatos_sheets_etapa2(engine_pg)
+        st.session_state.preview_sheets_etapa2 = res_calc
+        agregar_log(
+            f"📊 [SHEETS ETAPA2] Hoja: {res_calc['total_hoja']:,} | Nuevos a"
+            f" insertar: {res_calc['candidatos']:,} | Omitidos:"
+            f" {res_calc['omitidos_existentes_o_duplicados']:,}.",
+            consola_placeholder=consola_placeholder,
+        )
+      except Exception as e:
+        st.error(f"Error al consultar la hoja `etapa2`: {e}")
+        agregar_log(
+            f"❌ [ERROR SHEETS ETAPA2] {e}",
+            consola_placeholder=consola_placeholder,
+        )
 
-          if df_s2.empty:
-            st.warning("La hoja `etapa2` en Google Sheets no devolvió filas.")
+    prev_s2 = st.session_state.preview_sheets_etapa2
+    if prev_s2 is not None:
+      c_s2_1, c_s2_2, c_s2_3 = st.columns(3)
+      with c_s2_1:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">TOTAL FILAS EN HOJA ETAPA2</div>
+                        <div class="metric-value">{prev_s2['total_hoja']:,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+      with c_s2_2:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">NUEVOS LISTOS PARA INSERTAR</div>
+                        <div class="metric-value">{prev_s2['candidatos']:,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+      with c_s2_3:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">OMITIDOS (EXISTENTES / INVÁLIDOS)</div>
+                        <div class="metric-value">{prev_s2['omitidos_existentes_o_duplicados']:,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+      st.markdown(
+          "<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True
+      )
+
+      if prev_s2["candidatos"] > 0:
+        st.info(
+            f"Se pueden insertar **{prev_s2['candidatos']:,}** registros en"
+            " `usuarios_miaa_conmedidor`."
+        )
+        st.dataframe(
+            prev_s2["df_insertar"], use_container_width=True, height=240
+        )
+
+        confirmar_insert_etapa2 = st.checkbox(
+            f"⚠️ Confirmo que deseo insertar estos {prev_s2['candidatos']:,}"
+            " registros nuevos en `usuarios_miaa_conmedidor`",
+            key="chk_confirmar_insert_sheets_etapa2",
+        )
+
+        if st.button(
+            f"2. Insertar {prev_s2['candidatos']:,} Registros en"
+            " usuarios_miaa_conmedidor",
+            type="primary",
+            key="btn_insert_sheets_etapa2",
+            use_container_width=True,
+        ):
+          if not confirmar_insert_etapa2:
+            st.error(
+                "Debes marcar la casilla de confirmación para ejecutar la"
+                " inserción."
+            )
           else:
-            df_s2.columns = [str(c).strip() for c in df_s2.columns]
-            lower_map = {c.lower(): c for c in df_s2.columns}
+            try:
+              engine_pg = obtener_motor_postgres()
+              df_ins = prev_s2["df_insertar"].copy()
+              cols_pg_tabla = prev_s2["cols_pg_tabla"]
 
-            def pick_col(*candidates):
-              for cand in candidates:
-                if cand in df_s2.columns:
-                  return cand
-                if cand.lower() in lower_map:
-                  return lower_map[cand.lower()]
-              return None
-
-            c_cli = pick_col(
-                "Cliente", "cliente", "numeroCliente", "numero_cliente"
-            )
-            c_pred = pick_col(
-                "Predio_Viv", "predio_viv", "predio", "Predio"
-            )
-            c_ser = pick_col("_Serie", "_serie", "serie", "Serie")
-            c_col = pick_col("_Colonia", "_colonia", "colonia", "Colonia")
-            c_dom = pick_col("_Domicilio", "_domicilio", "domicilio", "Domicilio")
-            c_inst = pick_col(
-                "_Instalador", "_instalador", "instalador", "usuarioNombre"
-            )
-            c_tipo = pick_col(
-                "_Tipo_instalador", "_tipo_instalador", "tipo_instalador"
-            )
-            c_lec = pick_col(
-                "_Lectura_actual", "_lectura_actual", "lecturaActual", "lectura"
-            )
-            c_freg = pick_col(
-                "_Fecha_registro", "_fecha_registro", "fechaRegistro"
-            )
-            c_fins = pick_col(
-                "_Fecha_instalacion",
-                "_fecha_instalacion",
-                "fechaInstalacion",
-                "fecha_lev",
-            )
-            c_etapa = pick_col("etapa", "Etapa")
-            c_geom = pick_col("geom", "Geom", "wkt", "WKT")
-
-            invalidos = {"", "none", "nan", "null", "0"}
-            engine_pg = obtener_motor_postgres()
-            cols_pg_tabla = set(
-                obtener_columnas_tabla(
-                    engine_pg, "Usuarios", "usuarios_miaa_conmedidor"
-                )
-            )
-
-            with engine_pg.connect() as conn_s2:
-              df_exist = pd.read_sql(
-                  text("""
-                      SELECT
-                          TRIM(CAST("Cliente" AS TEXT)) AS cli_ex,
-                          TRIM(CAST("_Serie" AS TEXT)) AS ser_ex
-                      FROM "Usuarios"."usuarios_miaa_conmedidor"
-                  """),
-                  con=conn_s2,
-              )
-
-            set_cli_ex = set(
-                df_exist["cli_ex"][~df_exist["cli_ex"].str.lower().isin(invalidos)].dropna()
-            )
-            set_ser_ex = set(
-                df_exist["ser_ex"][~df_exist["ser_ex"].str.lower().isin(invalidos)].dropna()
-            )
-
-            vistos_cli_lote = set()
-            vistos_ser_lote = set()
-            filas_a_insertar = []
-            ahora_mx = datetime.now(ZONA_MEXICO)
-
-            for _, row in df_s2.iterrows():
-              cli_val = (
-                  str(row[c_cli]).strip()
-                  if c_cli and pd.notna(row[c_cli])
-                  else ""
-              )
-              ser_val = (
-                  str(row[c_ser]).strip()
-                  if c_ser and pd.notna(row[c_ser])
-                  else ""
-              )
-              pred_val = (
-                  str(row[c_pred]).strip()
-                  if c_pred and pd.notna(row[c_pred])
-                  else ""
-              )
-
-              cli_key = cli_val.lower()
-              ser_key = ser_val.lower()
-
-              if cli_key in invalidos and ser_key in invalidos:
-                continue
-              if cli_key and cli_key not in invalidos and (
-                  cli_val in set_cli_ex or cli_val in vistos_cli_lote
-              ):
-                continue
-              if ser_key and ser_key not in invalidos and (
-                  ser_val in set_ser_ex or ser_val in vistos_ser_lote
-              ):
-                continue
-
-              if cli_key and cli_key not in invalidos:
-                vistos_cli_lote.add(cli_val)
-              if ser_key and ser_key not in invalidos:
-                vistos_ser_lote.add(ser_val)
-
-              etapa_val = (
-                  str(row[c_etapa]).strip()
-                  if c_etapa and pd.notna(row[c_etapa]) and str(row[c_etapa]).strip() != ""
-                  else "2"
-              )
-
-              item = {}
-              if "Cliente" in cols_pg_tabla:
-                item["Cliente"] = (
-                    int(float(cli_val))
-                    if cli_val.replace(".", "", 1).isdigit()
-                    else (cli_val if cli_val else None)
-                )
-              if "Predio_Viv" in cols_pg_tabla:
-                item["Predio_Viv"] = pred_val if pred_val else None
-              if "_Serie" in cols_pg_tabla:
-                item["_Serie"] = ser_val if ser_val else None
-              if "_Colonia" in cols_pg_tabla and c_col:
-                item["_Colonia"] = (
-                    str(row[c_col]).strip() if pd.notna(row[c_col]) else None
-                )
-              if "_Domicilio" in cols_pg_tabla and c_dom:
-                item["_Domicilio"] = (
-                    str(row[c_dom]).strip() if pd.notna(row[c_dom]) else None
-                )
-              if "_Instalador" in cols_pg_tabla and c_inst:
-                item["_Instalador"] = (
-                    str(row[c_inst]).strip() if pd.notna(row[c_inst]) else None
-                )
-              if "_Tipo_instalador" in cols_pg_tabla and c_tipo:
-                item["_Tipo_instalador"] = (
-                    str(row[c_tipo]).strip() if pd.notna(row[c_tipo]) else None
-                )
-              if "_Lectura_actual" in cols_pg_tabla and c_lec:
-                try:
-                  item["_Lectura_actual"] = (
-                      float(row[c_lec]) if pd.notna(row[c_lec]) else None
-                  )
-                except Exception:
-                  item["_Lectura_actual"] = None
-              if "_Fecha_registro" in cols_pg_tabla and c_freg:
-                item["_Fecha_registro"] = (
-                    str(row[c_freg]).strip() if pd.notna(row[c_freg]) else None
-                )
-              if "_Fecha_instalacion" in cols_pg_tabla and c_fins:
-                item["_Fecha_instalacion"] = (
-                    str(row[c_fins]).strip() if pd.notna(row[c_fins]) else None
-                )
-              if "_Ultima_actualizacion" in cols_pg_tabla:
-                item["_Ultima_actualizacion"] = ahora_mx
-              if "etapa" in cols_pg_tabla:
-                item["etapa"] = etapa_val
-              if "geom" in cols_pg_tabla and c_geom and pd.notna(row[c_geom]):
-                g_str = str(row[c_geom]).strip()
-                if g_str.upper().startswith(("POINT", "SRID=")):
-                  item["geom_wkt"] = g_str
-                elif g_str.lower().startswith("01"):
-                  item["geom_hex"] = g_str
-
-              filas_a_insertar.append(item)
-
-            if not filas_a_insertar:
-              agregar_log(
-                  "ℹ️ [SHEETS ETAPA2] No hubo registros nuevos para insertar"
-                  " (todos existían o carecían de Cliente/_Serie).",
-                  consola_placeholder=consola_placeholder,
-              )
-              st.info(
-                  "No se encontraron registros nuevos para insertar en"
-                  " `usuarios_miaa_conmedidor`."
-              )
-            else:
-              df_ins = pd.DataFrame(filas_a_insertar)
               df_ins.to_sql(
                   "_staging_sheets_etapa2_insert",
                   con=engine_pg,
@@ -1808,8 +1881,12 @@ with tab3:
                   for c in df_ins.columns
                   if c in cols_pg_tabla and c != "geom"
               ]
-              tiene_geom_wkt = "geom_wkt" in df_ins.columns and "geom" in cols_pg_tabla
-              tiene_geom_hex = "geom_hex" in df_ins.columns and "geom" in cols_pg_tabla
+              tiene_geom_wkt = (
+                  "geom_wkt" in df_ins.columns and "geom" in cols_pg_tabla
+              )
+              tiene_geom_hex = (
+                  "geom_hex" in df_ins.columns and "geom" in cols_pg_tabla
+              )
 
               dest_list = [f'"{c}"' for c in cols_destino]
               sel_list = [f's."{c}"' for c in cols_destino]
@@ -1853,7 +1930,9 @@ with tab3:
                 res_ins = conn_ins.execute(query_ins)
                 conn_ins.commit()
                 insertados = (
-                    res_ins.rowcount if hasattr(res_ins, "rowcount") else len(df_ins)
+                    res_ins.rowcount
+                    if hasattr(res_ins, "rowcount")
+                    else len(df_ins)
                 )
                 conn_ins.execute(
                     text(
@@ -1872,15 +1951,23 @@ with tab3:
                   f"¡Se insertaron **{insertados:,}** registros desde Google"
                   " Sheets (`etapa2`) hacia `usuarios_miaa_conmedidor`!"
               )
+              st.session_state.preview_sheets_etapa2 = None
               st.cache_data.clear()
               st.rerun()
 
-        except Exception as e:
-          st.error(f"Error al insertar registros desde Google Sheets (`etapa2`): {e}")
-          agregar_log(
-              f"❌ [ERROR SHEETS ETAPA2] {e}",
-              consola_placeholder=consola_placeholder,
-          )
+            except Exception as e:
+              st.error(
+                  "Error al insertar registros desde Google Sheets"
+                  f" (`etapa2`): {e}"
+              )
+              agregar_log(
+                  f"❌ [ERROR SHEETS ETAPA2] {e}",
+                  consola_placeholder=consola_placeholder,
+              )
+      else:
+        st.info(
+            "No hay registros nuevos para insertar desde la hoja `etapa2`."
+        )
 
   st.markdown(
       "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
@@ -1920,13 +2007,11 @@ with tab3:
         )
       else:
         try:
-          sheet_csv_url = "https://docs.google.com/spreadsheets/d/1Ovj2DZ19Y8H4BtamnVwB71c2dyHC3dyVmau-tMbWre8/export?format=csv&gid=632917467"
-
           agregar_log(
               "📥 [GOOGLE SHEETS] Descargando datos de la hoja 'etapa1'...",
               consola_placeholder=consola_placeholder,
           )
-          df_sheets = pd.read_csv(sheet_csv_url)
+          df_sheets = pd.read_csv(SHEET_ETAPA1_URL)
 
           if df_sheets.empty:
             st.error(
