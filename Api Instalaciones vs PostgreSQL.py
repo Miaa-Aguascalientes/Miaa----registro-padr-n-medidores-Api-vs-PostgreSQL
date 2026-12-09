@@ -12,7 +12,7 @@ import streamlit as st
 ZONA_MEXICO = ZoneInfo("America/Mexico_City")
 
 st.set_page_config(
-    page_title="Registros de instalacion Mysql vs PostgresSQL",
+    page_title="Sistema Scada",
     page_icon="https://www.miaa.mx/favicon.ico",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -139,6 +139,35 @@ def obtener_motor_postgres():
   return create_engine(connection_string)
 
 
+def construir_select_geom_wkt(engine_pg, schema, table, alias="t"):
+  """Construye una lista de columnas SQL convirtiendo cualquier columna 'geom' a WKT con ST_AsText."""
+  query_cols = text("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = :schema
+          AND table_name = :table
+        ORDER BY ordinal_position
+    """)
+  with engine_pg.connect() as conn:
+    cols = [
+        row[0]
+        for row in conn.execute(
+            query_cols, {"schema": schema, "table": table}
+        ).fetchall()
+    ]
+
+  if not cols:
+    return f"{alias}.*"
+
+  select_parts = []
+  for c in cols:
+    if c.lower() == "geom":
+      select_parts.append(f'ST_AsText({alias}."{c}") AS "{c}"')
+    else:
+      select_parts.append(f'{alias}."{c}"')
+  return ", ".join(select_parts)
+
+
 @st.cache_data(ttl=600)
 def obtener_total_registros():
   try:
@@ -191,9 +220,12 @@ def obtener_total_etapa_2():
 def cargar_pagina_usuarios_db(limit=50, offset=0):
   try:
     engine_pg = obtener_motor_postgres()
+    cols_sql = construir_select_geom_wkt(
+        engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
+    )
     query = text(
-        'SELECT * FROM "Usuarios"."usuarios_miaa_conmedidor" LIMIT :lim OFFSET'
-        " :off"
+        f'SELECT {cols_sql} FROM "Usuarios"."usuarios_miaa_conmedidor" AS u'
+        " LIMIT :lim OFFSET :off"
     )
     return pd.read_sql(
         query, con=engine_pg, params={"lim": limit, "off": offset}
@@ -207,9 +239,12 @@ def cargar_pagina_usuarios_db(limit=50, offset=0):
 def cargar_pagina_medidores_inteligentes(limit=50, offset=0):
   try:
     engine_pg = obtener_motor_postgres()
+    cols_sql = construir_select_geom_wkt(
+        engine_pg, "Medidores", "medidores_inteligentes", alias="m"
+    )
     query = text(
-        'SELECT * FROM "Medidores"."medidores_inteligentes" LIMIT :lim OFFSET'
-        " :off"
+        f'SELECT {cols_sql} FROM "Medidores"."medidores_inteligentes" AS m'
+        " LIMIT :lim OFFSET :off"
     )
     return pd.read_sql(
         query, con=engine_pg, params={"lim": limit, "off": offset}
@@ -915,11 +950,10 @@ st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 # ==========================================
 # 9. PESTAÑAS DE LA APLICACIÓN
 # ==========================================
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3 = st.tabs([
     "🚰 Panel Principal y Gestión",
     "📋 Tablas de Datos (PostgreSQL y API)",
     "🛠️ Gestión Medidores Inteligentes",
-    "🛠️ Gestión Usuarios MIAA (Etapa 2)",
 ])
 
 with tab1:
@@ -1005,12 +1039,16 @@ with tab1:
     if btn_analizar_disc:
       try:
         engine_pg = obtener_motor_postgres()
-        query_disc = text("""
-                    SELECT * FROM "Usuarios"."usuarios_miaa_conmedidor"
-                    WHERE "_Serie" IS NOT NULL 
-                      AND TRIM(CAST("_Serie" AS TEXT)) != '' 
-                      AND LOWER(TRIM(CAST("_Serie" AS TEXT))) NOT IN ('none', 'nan', 'null')
-                      AND (etapa IS NULL OR TRIM(CAST(etapa AS TEXT)) != '2');
+        cols_disc = construir_select_geom_wkt(
+            engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
+        )
+        query_disc = text(f"""
+                    SELECT {cols_disc}
+                    FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+                    WHERE u."_Serie" IS NOT NULL 
+                      AND TRIM(CAST(u."_Serie" AS TEXT)) != '' 
+                      AND LOWER(TRIM(CAST(u."_Serie" AS TEXT))) NOT IN ('none', 'nan', 'null')
+                      AND (u.etapa IS NULL OR TRIM(CAST(u.etapa AS TEXT)) != '2');
                 """)
         with engine_pg.connect() as conn_disc:
           df_discrepancias = pd.read_sql(query_disc, con=conn_disc)
@@ -1249,10 +1287,14 @@ with tab1:
               params = {
                   f"val_{i}": val for i, val in enumerate(lista_valores_dup)
               }
+              cols_dup_rows = construir_select_geom_wkt(
+                  engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
+              )
               query_rows_dup = text(f"""
-                                SELECT * FROM "Usuarios"."usuarios_miaa_conmedidor"
-                                WHERE "{columna_duplicidad}" IN ({format_strings})
-                                ORDER BY "{columna_duplicidad}";
+                                SELECT {cols_dup_rows}
+                                FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+                                WHERE u."{columna_duplicidad}" IN ({format_strings})
+                                ORDER BY u."{columna_duplicidad}";
                             """)
               with engine_pg.connect() as conn_drows:
                 df_rows_dup = pd.read_sql(
@@ -1814,31 +1856,11 @@ with tab3:
     ):
       try:
         engine_pg = obtener_motor_postgres()
-        query_no_cruzados = text("""
-                    SELECT
-                        m.fid,
-                        ST_AsText(m.geom) AS geom,
-                        m.predio,
-                        m.cliente,
-                        m.serie,
-                        m.fecha_lev,
-                        m.domicilio,
-                        m.colonia,
-                        m.accesible,
-                        m.en_columpi,
-                        m.estatus,
-                        m.marca,
-                        m.modelo,
-                        m.diametro_m,
-                        m.observacio,
-                        m.nom_sup,
-                        m.ult_editor,
-                        m.fecha_act,
-                        m."nivel tarifario",
-                        m."tipo de giro",
-                        m."primer instalación",
-                        m.obs,
-                        m.etapa
+        cols_nc = construir_select_geom_wkt(
+            engine_pg, "Medidores", "medidores_inteligentes", alias="m"
+        )
+        query_no_cruzados = text(f"""
+                    SELECT {cols_nc}
                     FROM "Medidores"."medidores_inteligentes" AS m
                     WHERE NOT EXISTS (
                         SELECT 1 
@@ -1926,274 +1948,3 @@ with tab3:
     st.warning(
         f"No se pudo cargar la vista previa de `medidores_inteligentes`: {e}"
     )
-# --------------------------------------------------------------------------------------------------- Pestaña Gestion de sheets a la tabla usuarios_miaconmedidor ------------------------------------
-with tab4:
-    st.subheader("🛠️ Gestión de la tabla: usuarios_miaa_conmedidor (Etapa 2)")
-    st.markdown(
-        "Desde esta sección puedes auditar y sincronizar (UPSERT) la hoja **`etapa2`** de Google Sheets contra la base de datos "
-        "utilizando como llave principal el número de **Cliente** y respaldándose con **Predio_Viv**."
-    )
-
-    with st.container(border=True):
-        st.markdown("#### 🔍 Paso 1: Auditoría Avanzada por Cliente / Predio")
-        st.markdown(
-            "Haz clic en el botón para analizar el Google Sheet comparando primero por Cliente y secundariamente por Predio_Viv."
-        )
-
-        if st.button("Ejecutar Auditoría Avanzada (Etapa 2)", key="btn_auditar_etapa2", use_container_width=True):
-            try:
-                sheet_etapa2_csv_url = "https://docs.google.com/spreadsheets/d/1Ovj2DZ19Y8H4BtamnVwB71c2dyHC3dyVmau-tMbWre8/export?format=csv&gid=1668332296"
-                
-                agregar_log("📥 [AUDITORÍA] Descargando datos completos de la hoja 'etapa2'...")
-                df_auditoría = pd.read_csv(sheet_etapa2_csv_url, low_memory=False, dtype=str)
-
-                if df_auditoría.empty:
-                    st.error("El Google Sheet está vacío.")
-                else:
-                    df_auditoría.columns = df_auditoría.columns.str.strip()
-                    
-                    col_predio = next((c for c in ["Predio_Viv", "predio_viv", "predio", "PredioViv"] if c in df_auditoría.columns), None)
-                    col_cliente = next((c for c in ["Cliente", "cliente", "numCliente"] if c in df_auditoría.columns), None)
-
-                    if not col_predio or not col_cliente:
-                        st.error("No se encontraron las columnas clave 'Predio_Viv' o 'Cliente' en el Sheet.")
-                    else:
-                        df_auditoría["Predio_Viv_clean"] = df_auditoría[col_predio].fillna("").astype(str).str.strip()
-                        df_auditoría["Cliente_clean"] = df_auditoría[col_cliente].fillna("").astype(str).str.strip()
-
-                        engine_pg = obtener_motor_postgres()
-
-                        with engine_pg.connect() as conn_aud:
-                            df_pg_datos = pd.read_sql(
-                                'SELECT DISTINCT TRIM(CAST("Predio_Viv" AS TEXT)) as predio_pg, "Cliente" as cliente_pg FROM "Usuarios"."usuarios_miaa_conmedidor"',
-                                con=conn_aud
-                            )
-                        
-                        set_pg_predios = set(df_pg_datos["predio_pg"].dropna().astype(str).str.strip())
-                        set_pg_clientes = set(df_pg_datos["cliente_pg"].dropna().astype(str).str.strip())
-
-                        existentes = 0
-                        nuevos = 0
-
-                        for _, row in df_auditoría.iterrows():
-                            p = row["Predio_Viv_clean"]
-                            c = row["Cliente_clean"]
-                            
-                            c_valido = c != "" and c.lower() not in ["none", "nan", "null", "nat", "0"]
-                            p_valido = p != "" and p.lower() not in ["none", "nan", "null", "nat", "0"]
-
-                            encontrado = False
-                            # Llave principal: Cliente (porque nunca cambia aunque se le asigne predio nuevo)
-                            if c_valido and c in set_pg_clientes:
-                                encontrado = True
-                            elif p_valido and p in set_pg_predios:
-                                encontrado = True
-
-                            if encontrado:
-                                existentes += 1
-                            else:
-                                nuevos += 1
-
-                        st.session_state.df_sheet_audit = df_auditoría
-                        st.session_state.audit_listos = True
-
-                        st.success("¡Auditoría completada exitosamente!")
-                        
-                        col_a1, col_a2, col_a3 = st.columns(3)
-                        with col_a1:
-                            st.metric("Total Registros en Sheet", len(df_auditoría))
-                        with col_a2:
-                            st.metric("Registros que Ya Existen (Actualizables)", existentes)
-                        with col_a3:
-                            st.metric("Registros Nuevos (Insertables)", nuevos)
-
-            except Exception as e:
-                st.error(f"Error al realizar la auditoría: {e}")
-
-    if st.session_state.get("audit_listos", False):
-        with st.container(border=True):
-            st.markdown("#### ⚡ Paso 2: Sincronización Controlada por Cliente / Predio")
-            st.markdown(
-                "Una vez verificada la auditoría, marca la casilla y presiona el botón para actualizar los registros "
-                "existentes (buscando por Cliente o Predio) e insertar los nuevos."
-            )
-
-            confirmar_upsert_etapa2 = st.checkbox(
-                "⚠️ Confirmo que deseo actualizar/insertar los registros de la hoja `etapa2`",
-                key="chk_confirmar_upsert_etapa2",
-            )
-
-            if st.button("Ejecutar Sincronización (UPSERT) por Cliente/Predio", type="primary", key="btn_ejecutar_upsert_etapa2", use_container_width=True):
-                if not confirmar_upsert_etapa2:
-                    st.error("Debes marcar la casilla de confirmación para ejecutar la sincronización.")
-                else:
-                    try:
-                        df_etapa2_clean = st.session_state.df_sheet_audit.copy()
-                        df_etapa2_clean = df_etapa2_clean.replace(r'^\s*$', None, regex=True)
-                        df_etapa2_clean = df_etapa2_clean.where(pd.notnull(df_etapa2_clean), None)
-
-                        engine_pg = obtener_motor_postgres()
-
-                        agregar_log("📦 [UPSERT ETAPA 2] Subiendo datos limpios a tabla temporal (staging)...")
-                        df_etapa2_clean.to_sql(
-                            "_staging_usuarios_etapa2",
-                            con=engine_pg,
-                            schema="Usuarios",
-                            if_exists="replace",
-                            index=False,
-                            chunksize=5000,
-                        )
-
-                        agregar_log('⚡ [PASO 1/2] Actualizando registros existentes por Cliente o Predio...')
-
-                        # UPDATE dando prioridad al Cliente (para capturar cuando se llena un predio nulo) y respaldando por Predio
-                        query_update_existentes = text("""
-                            UPDATE "Usuarios"."usuarios_miaa_conmedidor" AS u
-                            SET 
-                                "Predio_Viv" = COALESCE(NULLIF(s."Predio_Viv_clean", ''), u."Predio_Viv"),
-                                "Nombre" = COALESCE(NULLIF(s."Nombre", ''), u."Nombre"),
-                                "Colonia" = COALESCE(NULLIF(s."Colonia", ''), u."Colonia"),
-                                "Domicilio" = COALESCE(NULLIF(s."Domicilio", ''), u."Domicilio"),
-                                "Estado_del" = COALESCE(NULLIF(s."Estado_del", ''), u."Estado_del"),
-                                "Situaci_n" = COALESCE(NULLIF(s."Situaci_n", ''), u."Situaci_n"),
-                                "Uso" = COALESCE(NULLIF(s."Uso", ''), u."Uso"),
-                                "Nivel" = COALESCE(NULLIF(s."Nivel", ''), u."Nivel"),
-                                "Tiene_medi" = COALESCE(NULLIF(s."Tiene_medi", ''), u."Tiene_medi"),
-                                "Marca" = COALESCE(NULLIF(s."Marca", ''), u."Marca"),
-                                "Modelo" = COALESCE(NULLIF(s."Modelo", ''), u."Modelo"),
-                                "Medidor" = COALESCE(NULLIF(CAST(s."Medidor" AS TEXT), ''), u."Medidor"),
-                                "Diametro_m" = COALESCE(NULLIF(CAST(s."Diametro_m" AS TEXT), ''), u."Diametro_m"),
-                                "Ubicaci_n" = COALESCE(NULLIF(s."Ubicaci_n", ''), u."Ubicaci_n"),
-                                "Primer_ins" = COALESCE(NULLIF(CAST(s."Primer_ins" AS TEXT), '')::DATE, u."Primer_ins"),
-                                "Cambios_de" = COALESCE(NULLIF(CAST(s."Cambios_de" AS TEXT), '')::DOUBLE PRECISION, u."Cambios_de"),
-                                "Lectura_Ac" = COALESCE(NULLIF(CAST(s."Lectura_Ac" AS TEXT), '')::DOUBLE PRECISION, u."Lectura_Ac"),
-                                "Latitud" = COALESCE(NULLIF(CAST(s."Latitud" AS TEXT), '')::DOUBLE PRECISION, u."Latitud"),
-                                "Longitud" = COALESCE(NULLIF(CAST(s."Longitud" AS TEXT), '')::DOUBLE PRECISION, u."Longitud"),
-                                "Plan_factu" = COALESCE(NULLIF(s."Plan_factu", ''), u."Plan_factu"),
-                                "Caso" = COALESCE(NULLIF(CAST(s."Caso" AS TEXT), '')::DOUBLE PRECISION, u."Caso"),
-                                "Ult__Anoma" = COALESCE(NULLIF(s."Ult_Anoma", ''), u."Ult__Anoma"),
-                                "Gran_consu" = COALESCE(NULLIF(s."Gran_consu", ''), u."Gran_consu"),
-                                "Es_macrome" = COALESCE(NULLIF(s."Es_macrome", ''), u."Es_macrome"),
-                                "Cmo_Factur" = COALESCE(NULLIF(CAST(s."Cmo_Factur" AS TEXT), '')::DOUBLE PRECISION, u."Cmo_Factur"),
-                                "Cmo_Promed" = COALESCE(NULLIF(CAST(s."Cmo_Promed" AS TEXT), '')::DOUBLE PRECISION, u."Cmo_Promed"),
-                                "_Serie" = COALESCE(NULLIF(s."_Serie", ''), u."_Serie"),
-                                "_Colonia" = COALESCE(NULLIF(s."_Colonia", ''), u."_Colonia"),
-                                "_Domicilio" = COALESCE(NULLIF(s."_Domicilio", ''), u."_Domicilio"),
-                                "_Instalador" = COALESCE(NULLIF(s."_Instalador", ''), u."_Instalador"),
-                                "_Tipo_instalador" = COALESCE(NULLIF(s."_Tipo_instalador", ''), u."_Tipo_instalador"),
-                                "_Lectura_actual" = COALESCE(NULLIF(CAST(s."_Lectura_actual" AS TEXT), '')::DOUBLE PRECISION, u."_Lectura_actual"),
-                                "_Fecha_registro" = COALESCE(NULLIF(CAST(s."_Fecha_registro" AS TEXT), '')::TIMESTAMP WITH TIME ZONE, u."_Fecha_registro"),
-                                "_Fecha_instalacion" = COALESCE(NULLIF(CAST(s."_Fecha_instalacion" AS TEXT), '')::TIMESTAMP WITH TIME ZONE, u."_Fecha_instalacion"),
-                                "_Ultima_actualizacion" = :tiempo_actual,
-                                geom = CASE 
-                                    WHEN s.geom IS NOT NULL AND TRIM(CAST(s.geom AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN') AND TRIM(CAST(s.geom AS TEXT)) LIKE '01%' 
-                                    THEN ST_GeomFromWKB(decode(TRIM(CAST(s.geom AS TEXT)), 'hex'))
-                                    WHEN s.geom IS NOT NULL AND TRIM(CAST(s.geom AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN') AND (TRIM(CAST(s.geom AS TEXT)) LIKE 'POINT%' OR TRIM(CAST(s.geom AS TEXT)) LIKE 'SRID=%') 
-                                    THEN ST_GeomFromText(TRIM(CAST(s.geom AS TEXT)))
-                                    ELSE u.geom 
-                                END,
-                                etapa = '2'
-                            FROM "Usuarios"."_staging_usuarios_etapa2" AS s
-                            WHERE (
-                                (s."Cliente" IS NOT NULL AND u."Cliente" = NULLIF(CAST(s."Cliente" AS TEXT), '')::INTEGER)
-                                OR 
-                                (s."Predio_Viv_clean" != '' AND TRIM(CAST(u."Predio_Viv" AS TEXT)) = s."Predio_Viv_clean")
-                            );
-                        """)
-
-                        with engine_pg.connect() as conn:
-                            res_up = conn.execute(
-                                query_update_existentes,
-                                {"tiempo_actual": datetime.now(ZONA_MEXICO)},
-                            )
-                            conn.commit()
-                            filas_actualizadas = res_up.rowcount if hasattr(res_up, "rowcount") else 0
-
-                            agregar_log('⚡ [PASO 2/2] Insertando nuevos registros...')
-
-                            query_insert_nuevos = text("""
-                                INSERT INTO "Usuarios"."usuarios_miaa_conmedidor" (
-                                    "Predio_Viv", "Cliente", "Nombre", "Colonia", "Domicilio", "Estado_del", 
-                                    "Situaci_n", "Uso", "Nivel", "Tiene_medi", "Marca", "Modelo", "Medidor", 
-                                    "Diametro_m", "Ubicaci_n", "Primer_ins", "Cambios_de", "Lectura_Ac", 
-                                    "Latitud", "Longitud", "Plan_factu", "Caso", "Ult__Anoma", "Gran_consu", 
-                                    "Es_macrome", "Cmo_Factur", "Cmo_Promed", "_Serie", "_Colonia", "_Domicilio", 
-                                    "_Instalador", "_Tipo_instalador", "_Lectura_actual", "_Fecha_registro", 
-                                    "_Fecha_instalacion", "_Ultima_actualizacion", geom, etapa
-                                )
-                                SELECT 
-                                    s."Predio_Viv_clean",
-                                    NULLIF(CAST(s."Cliente" AS TEXT), '')::INTEGER,
-                                    NULLIF(s."Nombre", ''),
-                                    NULLIF(s."Colonia", ''),
-                                    NULLIF(s."Domicilio", ''),
-                                    NULLIF(s."Estado_del", ''),
-                                    NULLIF(s."Situaci_n", ''),
-                                    NULLIF(s."Uso", ''),
-                                    NULLIF(s."Nivel", ''),
-                                    NULLIF(s."Tiene_medi", ''),
-                                    NULLIF(s."Marca", ''),
-                                    NULLIF(s."Modelo", ''),
-                                    NULLIF(CAST(s."Medidor" AS TEXT), ''),
-                                    NULLIF(CAST(s."Diametro_m" AS TEXT), ''),
-                                    NULLIF(s."Ubicaci_n", ''),
-                                    NULLIF(CAST(s."Primer_ins" AS TEXT), '')::DATE,
-                                    NULLIF(CAST(s."Cambios_de" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(CAST(s."Lectura_Ac" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(CAST(s."Latitud" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(CAST(s."Longitud" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(s."Plan_factu", ''),
-                                    NULLIF(CAST(s."Caso" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(s."Ult_Anoma", ''),
-                                    NULLIF(s."Gran_consu", ''),
-                                    NULLIF(s."Es_macrome", ''),
-                                    NULLIF(CAST(s."Cmo_Factur" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(CAST(s."Cmo_Promed" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(s."_Serie", ''),
-                                    NULLIF(s."_Colonia", ''),
-                                    NULLIF(s."_Domicilio", ''),
-                                    NULLIF(s."_Instalador", ''),
-                                    NULLIF(s."_Tipo_instalador", ''),
-                                    NULLIF(CAST(s."_Lectura_actual" AS TEXT), '')::DOUBLE PRECISION,
-                                    NULLIF(CAST(s."_Fecha_registro" AS TEXT), '')::TIMESTAMP WITH TIME ZONE,
-                                    NULLIF(CAST(s."_Fecha_instalacion" AS TEXT), '')::TIMESTAMP WITH TIME ZONE,
-                                    :tiempo_actual,
-                                    CASE 
-                                        WHEN s.geom IS NOT NULL AND TRIM(CAST(s.geom AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN') AND TRIM(CAST(s.geom AS TEXT)) LIKE '01%' 
-                                        THEN ST_GeomFromWKB(decode(TRIM(CAST(s.geom AS TEXT)), 'hex'))
-                                        WHEN s.geom IS NOT NULL AND TRIM(CAST(s.geom AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN') AND (TRIM(CAST(s.geom AS TEXT)) LIKE 'POINT%' OR TRIM(CAST(s.geom AS TEXT)) LIKE 'SRID=%') 
-                                        THEN ST_GeomFromText(TRIM(CAST(s.geom AS TEXT)))
-                                        ELSE NULL 
-                                    END,
-                                    '2'
-                                FROM "Usuarios"."_staging_usuarios_etapa2" AS s
-                                WHERE NOT EXISTS (
-                                    SELECT 1 FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                                    WHERE (
-                                        (s."Cliente" IS NOT NULL AND u."Cliente" = NULLIF(CAST(s."Cliente" AS TEXT), '')::INTEGER)
-                                        OR 
-                                        (s."Predio_Viv_clean" != '' AND TRIM(CAST(u."Predio_Viv" AS TEXT)) = s."Predio_Viv_clean")
-                                    )
-                                );
-                            """)
-
-                            res_ins = conn.execute(
-                                query_insert_nuevos,
-                                {"tiempo_actual": datetime.now(ZONA_MEXICO)},
-                            )
-                            conn.commit()
-                            filas_insertadas = res_ins.rowcount if hasattr(res_ins, "rowcount") else 0
-
-                            conn.execute(text('DROP TABLE IF EXISTS "Usuarios"."_staging_usuarios_etapa2"'))
-                            conn.commit()
-
-                        agregar_log(f"🎉 [UPSERT ETAPA 2 EXITOSO] Actualizados: {filas_actualizadas:,} | Insertados: {filas_insertadas:,}.")
-                        st.success(
-                            f"¡Sincronización completada! "
-                            f"Registros actualizados: **{filas_actualizadas:,}** | "
-                            f"Nuevos registros insertados: **{filas_insertadas:,}**"
-                        )
-                        st.rerun()
-
-                    except Exception as e:
-                        st.error(f"Error al ejecutar la sincronización: {e}")
