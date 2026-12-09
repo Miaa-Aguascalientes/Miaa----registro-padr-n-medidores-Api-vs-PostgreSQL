@@ -1957,10 +1957,11 @@ with tab4:
   )
   st.markdown(
       "Revisa la cantidad total de medidores en `medidores_inteligentes`,"
-      " cuántos no aparecen en `usuarios_miaa_conmedidor` y los casos donde"
-      " un registro figura en **etapa 2** en `usuarios_miaa_conmedidor` pero"
-      " aparece en **etapa 1** (o distinta de `'2'`) en"
-      " `medidores_inteligentes`."
+      " cuántos no aparecen en `usuarios_miaa_conmedidor`, los casos con"
+      " `etapa = '2'` en `usuarios_miaa_conmedidor` y `etapa = '1'` en"
+      " `medidores_inteligentes`, y **por qué existen más registros con"
+      " `etapa = '1'` en `usuarios_miaa_conmedidor` que en"
+      " `medidores_inteligentes`**."
   )
 
   if st.button(
@@ -1974,11 +1975,36 @@ with tab4:
       cols_m_wkt = construir_select_geom_wkt(
           engine_pg, "Medidores", "medidores_inteligentes", alias="m"
       )
+      cols_u_wkt = construir_select_geom_wkt(
+          engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
+      )
 
       with engine_pg.connect() as conn_aud:
         total_mi_aud = (
             conn_aud.execute(
                 text('SELECT COUNT(*) FROM "Medidores"."medidores_inteligentes"')
+            ).scalar()
+            or 0
+        )
+
+        total_u_e1 = (
+            conn_aud.execute(
+                text("""
+                    SELECT COUNT(*)
+                    FROM "Usuarios"."usuarios_miaa_conmedidor"
+                    WHERE TRIM(CAST(etapa AS TEXT)) = '1'
+                """)
+            ).scalar()
+            or 0
+        )
+
+        total_mi_e1 = (
+            conn_aud.execute(
+                text("""
+                    SELECT COUNT(*)
+                    FROM "Medidores"."medidores_inteligentes"
+                    WHERE TRIM(CAST(etapa AS TEXT)) = '1'
+                """)
             ).scalar()
             or 0
         )
@@ -2050,6 +2076,51 @@ with tab4:
         """)
         df_u2_m_no2 = pd.read_sql(query_u2_m_no2, con=conn_aud)
 
+        # Desglose de por qué usuarios_miaa_conmedidor tiene más etapa = '1' que medidores_inteligentes
+        query_u1_sin_m = text(f"""
+            SELECT {cols_u_wkt}
+            FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+            WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM "Medidores"."medidores_inteligentes" AS m
+                  WHERE TRIM(CAST(m.predio AS TEXT)) = TRIM(CAST(u."Predio_Viv" AS TEXT))
+              )
+        """)
+        df_u1_sin_m = pd.read_sql(query_u1_sin_m, con=conn_aud)
+
+        query_u1_m_distinto1 = text("""
+            SELECT
+                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv,
+                u."Cliente" AS cliente_u,
+                m.cliente AS cliente_mi,
+                u."_Serie" AS serie_u,
+                m.serie AS serie_mi,
+                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
+                COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
+                ST_AsText(m.geom) AS geom_mi
+            FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+            INNER JOIN "Medidores"."medidores_inteligentes" AS m
+                ON TRIM(CAST(m.predio AS TEXT)) = TRIM(CAST(u."Predio_Viv" AS TEXT))
+            WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
+              AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '1')
+        """)
+        df_u1_m_distinto1 = pd.read_sql(query_u1_m_distinto1, con=conn_aud)
+
+        query_u1_duplicados = text("""
+            SELECT
+                TRIM(CAST("Predio_Viv" AS TEXT)) AS predio_viv,
+                COUNT(*) AS veces_en_usuarios_etapa1
+            FROM "Usuarios"."usuarios_miaa_conmedidor"
+            WHERE TRIM(CAST(etapa AS TEXT)) = '1'
+              AND "Predio_Viv" IS NOT NULL
+              AND TRIM(CAST("Predio_Viv" AS TEXT)) != ''
+            GROUP BY TRIM(CAST("Predio_Viv" AS TEXT))
+            HAVING COUNT(*) > 1
+            ORDER BY veces_en_usuarios_etapa1 DESC
+        """)
+        df_u1_duplicados = pd.read_sql(query_u1_duplicados, con=conn_aud)
+
       c_a1, c_a2, c_a3, c_a4 = st.columns(4)
       with c_a1:
         st.markdown(
@@ -2080,8 +2151,8 @@ with tab4:
             f"""
                 <div class="metric-card">
                     <div class="metric-content">
-                        <div class="metric-title">USUARIOS ETAPA 2 / MI ETAPA 1</div>
-                        <div class="metric-value">{len(df_u2_m1):,}</div>
+                        <div class="metric-title">USUARIOS ETAPA 1 VS MI ETAPA 1</div>
+                        <div class="metric-value" style="font-size: 16px; margin-top: 2px;">U: {total_u_e1:,} | MI: {total_mi_e1:,}</div>
                     </div>
                 </div>
             """,
@@ -2092,13 +2163,66 @@ with tab4:
             f"""
                 <div class="metric-card">
                     <div class="metric-content">
-                        <div class="metric-title">USUARIOS ETAPA 2 / MI != 2</div>
-                        <div class="metric-value">{len(df_u2_m_no2):,}</div>
+                        <div class="metric-title">USUARIOS ETAPA 2 / MI ETAPA 1</div>
+                        <div class="metric-value">{len(df_u2_m1):,}</div>
                     </div>
                 </div>
             """,
             unsafe_allow_html=True,
         )
+
+      st.markdown(
+          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      )
+
+      # Explicación directa de la diferencia de Etapa 1
+      diferencia_e1 = total_u_e1 - total_mi_e1
+      with st.container(border=True):
+        st.markdown(
+            "#### 📌 ¿Por qué existen más registros con Etapa 1 en"
+            " `usuarios_miaa_conmedidor` que en `medidores_inteligentes`?"
+        )
+        st.markdown(
+            f"- **Etapa 1 en `usuarios_miaa_conmedidor`:** **{total_u_e1:,}**\n"
+            f"- **Etapa 1 en `medidores_inteligentes`:** **{total_mi_e1:,}**\n"
+            f"- **Diferencia neta (`usuarios` − `medidores_inteligentes`):**"
+            f" **{diferencia_e1:+,}**"
+        )
+        st.markdown(
+            "Las causas principales detectadas en la base de datos son:\n"
+            f"1. **Predios en `usuarios_miaa_conmedidor` con etapa `'1'` que no"
+            f" existen en `medidores_inteligentes`:** **{len(df_u1_sin_m):,}**"
+            " registros (padrón de usuarios sin registro en"
+            " `medidores_inteligentes`).\n"
+            f"2. **Predios que sí existen en `medidores_inteligentes` pero con"
+            " etapa distinta de `'1'`:**"
+            f" **{len(df_u1_m_distinto1):,}** registros.\n"
+            f"3. **Predios duplicados con etapa `'1'` dentro de"
+            f" `usuarios_miaa_conmedidor`:** **{len(df_u1_duplicados):,}**"
+            " predios repetidos."
+        )
+
+        if not df_u1_sin_m.empty:
+          st.markdown(
+              "##### 📋 Registros en `usuarios_miaa_conmedidor` (Etapa 1) que"
+              " NO existen en `medidores_inteligentes`:"
+          )
+          st.dataframe(df_u1_sin_m, use_container_width=True, height=280)
+
+        if not df_u1_m_distinto1.empty:
+          st.markdown(
+              "##### 📋 Cruce de registros con Etapa 1 en"
+              " `usuarios_miaa_conmedidor` cuya etapa en"
+              " `medidores_inteligentes` es distinta de `'1'`:"
+          )
+          st.dataframe(df_u1_m_distinto1, use_container_width=True, height=280)
+
+        if not df_u1_duplicados.empty:
+          st.markdown(
+              "##### 📋 Predios duplicados con Etapa 1 en"
+              " `usuarios_miaa_conmedidor`:"
+          )
+          st.dataframe(df_u1_duplicados, use_container_width=True, height=220)
 
       st.markdown(
           "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
