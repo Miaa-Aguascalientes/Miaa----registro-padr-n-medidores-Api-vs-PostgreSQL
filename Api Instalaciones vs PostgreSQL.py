@@ -141,7 +141,7 @@ URL_INSTALACIONES = "https://prelec.miaa.mx/msvc-tecnica/medidores/instalaciones
 def obtener_motor_postgres():
   pg = st.secrets["postgres"]
   connection_string = f"postgresql+psycopg2://{pg['user']}:{pg['password']}@{pg['host']}:{pg['port']}/{pg['database']}"
-  return create_engine(connection_string)
+  return create_engine(connection_string, pool_pre_ping=True)
 
 
 def construir_select_geom_wkt(engine_pg, schema, table, alias="t"):
@@ -273,7 +273,6 @@ def cargar_datos_api():
   max_intentos = 5
   data = None
 
-  # 1. Obtener Token con reintentos
   for intento in range(1, max_intentos + 1):
     try:
       res_login = requests.post(
@@ -299,7 +298,6 @@ def cargar_datos_api():
     )
     return pd.DataFrame()
 
-  # 2. Consultar Instalaciones con Backoff Exponencial ante 503
   for intento in range(1, max_intentos + 1):
     try:
       res_inst = requests.get(
@@ -312,7 +310,7 @@ def cargar_datos_api():
       )
 
       if res_inst.status_code == 503:
-        tiempo_espera = intento * 5  # 5s, 10s, 15s, 20s...
+        tiempo_espera = intento * 5
         agregar_log(
             f"⚠️ [AVISO API] Intento {intento}/{max_intentos}: Servidor ocupado"
             f" (HTTP 503). Reintentando en {tiempo_espera}s..."
@@ -1984,22 +1982,25 @@ with tab4:
   ):
     try:
       agregar_log(
-          "🔎 [AUDITORÍA TAB 4] Iniciando auditoría integral entre"
+          "🔎 [AUDITORÍA TAB 4] Iniciando auditoría rápida entre"
           " medidores_inteligentes y usuarios_miaa_conmedidor...",
           consola_placeholder=consola_placeholder,
       )
       engine_pg = obtener_motor_postgres()
-      cols_m_wkt = construir_select_geom_wkt(
-          engine_pg, "Medidores", "medidores_inteligentes", alias="m"
-      )
-      cols_u_wkt = construir_select_geom_wkt(
-          engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
+      valores_invalidos = (
+          "",
+          "none",
+          "nan",
+          "null",
+          "None",
+          "NaN",
+          "0",
       )
 
       with engine_pg.connect() as conn_aud:
+        # Paso 1/6: Conteos y etapas
         agregar_log(
-            "📊 [AUDITORÍA TAB 4] Paso 1/6: Contando totales y registros por"
-            " etapa...",
+            "📊 [AUDITORÍA TAB 4] Paso 1/6: Contando totales y etapas...",
             consola_placeholder=consola_placeholder,
         )
         total_mi_aud = (
@@ -2042,215 +2043,294 @@ with tab4:
             con=conn_aud,
         )
 
+        # Paso 2/6: Cargar conjuntos ligeros de usuarios_miaa_conmedidor y medidores_inteligentes
         agregar_log(
-            "🔍 [AUDITORÍA TAB 4] Paso 2/6: Identificando medidores que no"
-            " aparecen en usuarios_miaa_conmedidor...",
+            "🔍 [AUDITORÍA TAB 4] Paso 2/6: Cargando claves y calculando"
+            " medidores ausentes en usuarios...",
             consola_placeholder=consola_placeholder,
         )
-        query_ausentes_en_usuarios = text(f"""
-            SELECT {cols_m_wkt}
-            FROM "Medidores"."medidores_inteligentes" AS m
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                WHERE (
-                    m.cliente IS NOT NULL
-                    AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                    AND TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-                )
-                OR (
-                    m.serie IS NOT NULL
-                    AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                    AND TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
-                )
-            )
-        """)
-        df_ausentes_usuarios = pd.read_sql(
-            query_ausentes_en_usuarios, con=conn_aud
+        df_u_keys = pd.read_sql(
+            text("""
+                SELECT
+                    TRIM(CAST("Cliente" AS TEXT)) AS cli_u,
+                    TRIM(CAST("_Serie" AS TEXT)) AS ser_u,
+                    TRIM(CAST("Predio_Viv" AS TEXT)) AS pred_u,
+                    TRIM(CAST(etapa AS TEXT)) AS etapa_u
+                FROM "Usuarios"."usuarios_miaa_conmedidor"
+            """),
+            con=conn_aud,
         )
 
+        df_m_full = pd.read_sql(
+            text("""
+                SELECT
+                    fid,
+                    TRIM(CAST(predio AS TEXT)) AS predio,
+                    cliente,
+                    TRIM(CAST(cliente AS TEXT)) AS cli_m,
+                    serie,
+                    TRIM(CAST(serie AS TEXT)) AS ser_m,
+                    COALESCE(NULLIF(TRIM(CAST(etapa AS TEXT)), ''), 'Sin etapa') AS etapa_m,
+                    domicilio,
+                    colonia
+                FROM "Medidores"."medidores_inteligentes"
+            """),
+            con=conn_aud,
+        )
+
+        set_cli_u = set(
+            df_u_keys["cli_u"][~df_u_keys["cli_u"].isin(valores_invalidos)].dropna()
+        )
+        set_ser_u = set(
+            df_u_keys["ser_u"][~df_u_keys["ser_u"].isin(valores_invalidos)].dropna()
+        )
+
+        mask_ausente = (
+            ~df_m_full["cli_m"].isin(set_cli_u)
+            & ~df_m_full["ser_m"].isin(set_ser_u)
+        )
+        df_ausentes_usuarios = df_m_full.loc[
+            mask_ausente,
+            ["fid", "predio", "cliente", "serie", "etapa_m", "domicilio", "colonia"],
+        ].copy()
+
+        # Paso 3/6: Cruces etapa = '2' en usuarios y etapa = '1' en medidores_inteligentes
         agregar_log(
-            "🔄 [AUDITORÍA TAB 4] Paso 3/6: Buscando cruces donde usuarios"
-            " tienen etapa = '2' y medidores_inteligentes etapa = '1'...",
+            "🔄 [AUDITORÍA TAB 4] Paso 3/6: Detectando casos etapa 2 en"
+            " usuarios y etapa 1 en medidores_inteligentes...",
             consola_placeholder=consola_placeholder,
         )
-        query_u2_m1_cli = text("""
-            SELECT
-                'Por Cliente' AS criterio_cruce,
-                m.fid,
-                ST_AsText(m.geom) AS geom,
-                TRIM(CAST(m.predio AS TEXT)) AS predio,
-                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
-                m.cliente AS cliente_mi,
-                u."Cliente" AS cliente_u,
-                m.serie AS serie_mi,
-                u."_Serie" AS "_Serie",
-                TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
-                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
-                m.domicilio,
-                m.colonia
-            FROM "Medidores"."medidores_inteligentes" AS m
-            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
-                ON TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-            WHERE m.cliente IS NOT NULL
-              AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-              AND TRIM(CAST(u.etapa AS TEXT)) = '2'
-              AND TRIM(CAST(m.etapa AS TEXT)) = '1'
-        """)
-        df_u2_m1_cli = pd.read_sql(query_u2_m1_cli, con=conn_aud)
+        df_u2 = df_u_keys[df_u_keys["etapa_u"] == "2"].copy()
+        df_m1 = df_m_full[df_m_full["etapa_m"] == "1"].copy()
 
-        query_u2_m1_ser = text("""
-            SELECT
-                'Por Serie' AS criterio_cruce,
-                m.fid,
-                ST_AsText(m.geom) AS geom,
-                TRIM(CAST(m.predio AS TEXT)) AS predio,
-                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
-                m.cliente AS cliente_mi,
-                u."Cliente" AS cliente_u,
-                m.serie AS serie_mi,
-                u."_Serie" AS "_Serie",
-                TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
-                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
-                m.domicilio,
-                m.colonia
-            FROM "Medidores"."medidores_inteligentes" AS m
-            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
-                ON TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
-            WHERE m.serie IS NOT NULL
-              AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-              AND TRIM(CAST(u.etapa AS TEXT)) = '2'
-              AND TRIM(CAST(m.etapa AS TEXT)) = '1'
-        """)
-        df_u2_m1_ser = pd.read_sql(query_u2_m1_ser, con=conn_aud)
+        m1_valid_cli = df_m1[~df_m1["cli_m"].isin(valores_invalidos)]
+        u2_valid_cli = df_u2[~df_u2["cli_u"].isin(valores_invalidos)]
+        cruce_u2_m1_cli = pd.merge(
+            m1_valid_cli,
+            u2_valid_cli,
+            left_on="cli_m",
+            right_on="cli_u",
+            how="inner",
+        )
+        cruce_u2_m1_cli["criterio_cruce"] = "Por Cliente"
+
+        m1_valid_ser = df_m1[~df_m1["ser_m"].isin(valores_invalidos)]
+        u2_valid_ser = df_u2[~df_u2["ser_u"].isin(valores_invalidos)]
+        cruce_u2_m1_ser = pd.merge(
+            m1_valid_ser,
+            u2_valid_ser,
+            left_on="ser_m",
+            right_on="ser_u",
+            how="inner",
+        )
+        cruce_u2_m1_ser["criterio_cruce"] = "Por Serie"
+
         df_u2_m1 = pd.concat(
-            [df_u2_m1_cli, df_u2_m1_ser], ignore_index=True
-        ).drop_duplicates(subset=["fid", "cliente_mi", "serie_mi"])
+            [cruce_u2_m1_cli, cruce_u2_m1_ser], ignore_index=True
+        ).drop_duplicates(subset=["fid", "cli_m", "ser_m"])
 
+        if not df_u2_m1.empty:
+          df_u2_m1 = df_u2_m1[[
+              "criterio_cruce",
+              "fid",
+              "predio",
+              "pred_u",
+              "cliente",
+              "cli_u",
+              "serie",
+              "ser_u",
+              "etapa_m",
+              "etapa_u",
+              "domicilio",
+              "colonia",
+          ]].rename(
+              columns={
+                  "pred_u": "predio_viv_u",
+                  "cliente": "cliente_mi",
+                  "cli_u": "cliente_u",
+                  "serie": "serie_mi",
+                  "ser_u": "_Serie",
+                  "etapa_m": "etapa_medidores_inteligentes",
+                  "etapa_u": "etapa_usuarios_miaa",
+              }
+          )
+
+        # Paso 4/6: Duplicados de Cliente y _Serie / serie
         agregar_log(
-            "🚫 [AUDITORÍA TAB 4] Paso 4/6: Verificando unicidad de Cliente y"
-            " _Serie / serie en ambas tablas...",
+            "🚫 [AUDITORÍA TAB 4] Paso 4/6: Verificando duplicados de Cliente"
+            " y _Serie / serie...",
             consola_placeholder=consola_placeholder,
         )
-        df_dup_cliente_u = pd.read_sql(
-            text("""
-                SELECT TRIM(CAST("Cliente" AS TEXT)) AS cliente,
-                       COUNT(*) AS veces_repetido,
-                       STRING_AGG(DISTINCT TRIM(CAST("Predio_Viv" AS TEXT)), ', ') AS predios_asociados,
-                       STRING_AGG(DISTINCT TRIM(CAST("_Serie" AS TEXT)), ', ') AS series_asociadas
-                FROM "Usuarios"."usuarios_miaa_conmedidor"
-                WHERE "Cliente" IS NOT NULL
-                  AND TRIM(CAST("Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                GROUP BY TRIM(CAST("Cliente" AS TEXT))
-                HAVING COUNT(*) > 1
-                ORDER BY veces_repetido DESC, cliente
-            """),
-            con=conn_aud,
-        )
-
-        df_dup_cliente_m = pd.read_sql(
-            text("""
-                SELECT TRIM(CAST(cliente AS TEXT)) AS cliente,
-                       COUNT(*) AS veces_repetido,
-                       STRING_AGG(DISTINCT TRIM(CAST(predio AS TEXT)), ', ') AS predios_asociados,
-                       STRING_AGG(DISTINCT TRIM(CAST(serie AS TEXT)), ', ') AS series_asociadas
-                FROM "Medidores"."medidores_inteligentes"
-                WHERE cliente IS NOT NULL
-                  AND TRIM(CAST(cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                GROUP BY TRIM(CAST(cliente AS TEXT))
-                HAVING COUNT(*) > 1
-                ORDER BY veces_repetido DESC, cliente
-            """),
-            con=conn_aud,
-        )
-
-        df_dup_serie_u = pd.read_sql(
-            text("""
-                SELECT TRIM(CAST("_Serie" AS TEXT)) AS "_Serie",
-                       COUNT(*) AS veces_repetida,
-                       COUNT(DISTINCT TRIM(CAST("Cliente" AS TEXT))) AS clientes_distintos,
-                       STRING_AGG(DISTINCT TRIM(CAST("Cliente" AS TEXT)), ', ') AS clientes,
-                       STRING_AGG(DISTINCT TRIM(CAST("Predio_Viv" AS TEXT)), ', ') AS predios
-                FROM "Usuarios"."usuarios_miaa_conmedidor"
-                WHERE "_Serie" IS NOT NULL
-                  AND TRIM(CAST("_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                GROUP BY TRIM(CAST("_Serie" AS TEXT))
-                HAVING COUNT(*) > 1
-                ORDER BY veces_repetida DESC, "_Serie"
-            """),
-            con=conn_aud,
-        )
-
-        df_dup_serie_m = pd.read_sql(
-            text("""
-                SELECT TRIM(CAST(serie AS TEXT)) AS serie_medidor,
-                       COUNT(*) AS veces_repetida,
-                       COUNT(DISTINCT TRIM(CAST(cliente AS TEXT))) AS clientes_distintos,
-                       STRING_AGG(DISTINCT TRIM(CAST(cliente AS TEXT)), ', ') AS clientes,
-                       STRING_AGG(DISTINCT TRIM(CAST(predio AS TEXT)), ', ') AS predios
-                FROM "Medidores"."medidores_inteligentes"
-                WHERE serie IS NOT NULL
-                  AND TRIM(CAST(serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                GROUP BY TRIM(CAST(serie AS TEXT))
-                HAVING COUNT(*) > 1
-                ORDER BY veces_repetida DESC, serie_medidor
-            """),
-            con=conn_aud,
-        )
-
-        agregar_log(
-            "📌 [AUDITORÍA TAB 4] Paso 5/6: Analizando registros Etapa 1 en"
-            " usuarios_miaa_conmedidor vs medidores_inteligentes...",
-            consola_placeholder=consola_placeholder,
-        )
-        query_u1_sin_match_mi = text(f"""
-            SELECT {cols_u_wkt}
-            FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-            WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM "Medidores"."medidores_inteligentes" AS m
-                  WHERE TRIM(CAST(m.etapa AS TEXT)) = '1'
-                    AND (
-                        (
-                            u."Cliente" IS NOT NULL
-                            AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                            AND TRIM(CAST(m.cliente AS TEXT)) = TRIM(CAST(u."Cliente" AS TEXT))
-                        )
-                        OR (
-                            u."_Serie" IS NOT NULL
-                            AND TRIM(CAST(u."_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                            AND TRIM(CAST(m.serie AS TEXT)) = TRIM(CAST(u."_Serie" AS TEXT))
-                        )
-                    )
+        u_cli_val = df_u_keys[~df_u_keys["cli_u"].isin(valores_invalidos)]
+        dup_cli_u_counts = u_cli_val["cli_u"].value_counts()
+        dup_cli_u_ids = dup_cli_u_counts[dup_cli_u_counts > 1].index
+        if len(dup_cli_u_ids) > 0:
+          df_dup_cliente_u = (
+              u_cli_val[u_cli_val["cli_u"].isin(dup_cli_u_ids)]
+              .groupby("cli_u", as_index=False)
+              .agg(
+                  veces_repetido=("cli_u", "count"),
+                  predios_asociados=(
+                      "pred_u",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+                  series_asociadas=(
+                      "ser_u",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
               )
-        """)
-        df_u1_sin_match_mi = pd.read_sql(
-            query_u1_sin_match_mi, con=conn_aud
+              .rename(columns={"cli_u": "cliente"})
+              .sort_values(by=["veces_repetido", "cliente"], ascending=[False, True])
+          )
+        else:
+          df_dup_cliente_u = pd.DataFrame(
+              columns=["cliente", "veces_repetido", "predios_asociados", "series_asociadas"]
+          )
+
+        m_cli_val = df_m_full[~df_m_full["cli_m"].isin(valores_invalidos)]
+        dup_cli_m_counts = m_cli_val["cli_m"].value_counts()
+        dup_cli_m_ids = dup_cli_m_counts[dup_cli_m_counts > 1].index
+        if len(dup_cli_m_ids) > 0:
+          df_dup_cliente_m = (
+              m_cli_val[m_cli_val["cli_m"].isin(dup_cli_m_ids)]
+              .groupby("cli_m", as_index=False)
+              .agg(
+                  veces_repetido=("cli_m", "count"),
+                  predios_asociados=(
+                      "predio",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+                  series_asociadas=(
+                      "ser_m",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+              )
+              .rename(columns={"cli_m": "cliente"})
+              .sort_values(by=["veces_repetido", "cliente"], ascending=[False, True])
+          )
+        else:
+          df_dup_cliente_m = pd.DataFrame(
+              columns=["cliente", "veces_repetido", "predios_asociados", "series_asociadas"]
+          )
+
+        u_ser_val = df_u_keys[~df_u_keys["ser_u"].isin(valores_invalidos)]
+        dup_ser_u_counts = u_ser_val["ser_u"].value_counts()
+        dup_ser_u_ids = dup_ser_u_counts[dup_ser_u_counts > 1].index
+        if len(dup_ser_u_ids) > 0:
+          df_dup_serie_u = (
+              u_ser_val[u_ser_val["ser_u"].isin(dup_ser_u_ids)]
+              .groupby("ser_u", as_index=False)
+              .agg(
+                  veces_repetida=("ser_u", "count"),
+                  clientes_distintos=(
+                      "cli_u",
+                      lambda s: len(set(x for x in s if x)),
+                  ),
+                  clientes=(
+                      "cli_u",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+                  predios=(
+                      "pred_u",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+              )
+              .rename(columns={"ser_u": "_Serie"})
+              .sort_values(by=["veces_repetida", "_Serie"], ascending=[False, True])
+          )
+        else:
+          df_dup_serie_u = pd.DataFrame(
+              columns=["_Serie", "veces_repetida", "clientes_distintos", "clientes", "predios"]
+          )
+
+        m_ser_val = df_m_full[~df_m_full["ser_m"].isin(valores_invalidos)]
+        dup_ser_m_counts = m_ser_val["ser_m"].value_counts()
+        dup_ser_m_ids = dup_ser_m_counts[dup_ser_m_counts > 1].index
+        if len(dup_ser_m_ids) > 0:
+          df_dup_serie_m = (
+              m_ser_val[m_ser_val["ser_m"].isin(dup_ser_m_ids)]
+              .groupby("ser_m", as_index=False)
+              .agg(
+                  veces_repetida=("ser_m", "count"),
+                  clientes_distintos=(
+                      "cli_m",
+                      lambda s: len(set(x for x in s if x)),
+                  ),
+                  clientes=(
+                      "cli_m",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+                  predios=(
+                      "predio",
+                      lambda s: ", ".join(sorted(set(x for x in s if x))),
+                  ),
+              )
+              .rename(columns={"ser_m": "serie_medidor"})
+              .sort_values(by=["veces_repetida", "serie_medidor"], ascending=[False, True])
+          )
+        else:
+          df_dup_serie_m = pd.DataFrame(
+              columns=["serie_medidor", "veces_repetida", "clientes_distintos", "clientes", "predios"]
+          )
+
+        # Paso 5/6: Diferencia de Etapa 1 entre usuarios_miaa_conmedidor y medidores_inteligentes
+        agregar_log(
+            "📌 [AUDITORÍA TAB 4] Paso 5/6: Analizando diferencia de Etapa 1"
+            " entre ambas tablas...",
+            consola_placeholder=consola_placeholder,
+        )
+        set_cli_m1 = set(m1_valid_cli["cli_m"].dropna())
+        set_ser_m1 = set(m1_valid_ser["ser_m"].dropna())
+
+        df_u1 = df_u_keys[df_u_keys["etapa_u"] == "1"].copy()
+        mask_u1_sin_match = (
+            ~df_u1["cli_u"].isin(set_cli_m1)
+            & ~df_u1["ser_u"].isin(set_ser_m1)
+        )
+        df_u1_sin_match_mi = df_u1.loc[
+            mask_u1_sin_match, ["pred_u", "cli_u", "ser_u", "etapa_u"]
+        ].rename(
+            columns={
+                "pred_u": "Predio_Viv",
+                "cli_u": "Cliente",
+                "ser_u": "_Serie",
+                "etapa_u": "etapa",
+            }
         )
 
-        query_u1_en_mi_otra_etapa = text("""
-            SELECT
-                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
-                TRIM(CAST(m.predio AS TEXT)) AS predio_mi,
-                u."Cliente" AS cliente_u,
-                m.cliente AS cliente_mi,
-                u."_Serie" AS "_Serie",
-                m.serie AS serie_mi,
-                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios,
-                COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
-                ST_AsText(m.geom) AS geom_mi
-            FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-            INNER JOIN "Medidores"."medidores_inteligentes" AS m
-                ON TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-            WHERE u."Cliente" IS NOT NULL
-              AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-              AND TRIM(CAST(u.etapa AS TEXT)) = '1'
-              AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '1')
-        """)
-        df_u1_en_mi_otra_etapa = pd.read_sql(
-            query_u1_en_mi_otra_etapa, con=conn_aud
+        m_otra_etapa = df_m_full[df_m_full["etapa_m"] != "1"]
+        m_otra_cli = m_otra_etapa[~m_otra_etapa["cli_m"].isin(valores_invalidos)]
+        u1_valid_cli = df_u1[~df_u1["cli_u"].isin(valores_invalidos)]
+
+        df_u1_en_mi_otra_etapa = pd.merge(
+            u1_valid_cli,
+            m_otra_cli,
+            left_on="cli_u",
+            right_on="cli_m",
+            how="inner",
         )
+        if not df_u1_en_mi_otra_etapa.empty:
+          df_u1_en_mi_otra_etapa = df_u1_en_mi_otra_etapa[[
+              "pred_u",
+              "predio",
+              "cli_u",
+              "cliente",
+              "ser_u",
+              "serie",
+              "etapa_u",
+              "etapa_m",
+          ]].rename(
+              columns={
+                  "pred_u": "predio_viv_u",
+                  "predio": "predio_mi",
+                  "cli_u": "cliente_u",
+                  "cliente": "cliente_mi",
+                  "ser_u": "_Serie",
+                  "serie": "serie_mi",
+                  "etapa_u": "etapa_usuarios",
+                  "etapa_m": "etapa_medidores_inteligentes",
+              }
+          )
 
       st.session_state.auditoria_tab4_data = {
           "total_mi_aud": total_mi_aud,
@@ -2268,7 +2348,7 @@ with tab4:
           "ejecutado_en": datetime.now(ZONA_MEXICO).strftime("%H:%M:%S"),
       }
       agregar_log(
-          f"✅ [AUDITORÍA TAB 4] Paso 6/6: Auditoría completada. Total MI:"
+          f"✅ [AUDITORÍA TAB 4] Paso 6/6: Completada. Total MI:"
           f" {total_mi_aud:,} | Ausentes en usuarios:"
           f" {len(df_ausentes_usuarios):,} | Etapa 1 U vs MI: {total_u_e1:,}"
           f" vs {total_mi_e1:,} | U etapa 2 / MI etapa 1: {len(df_u2_m1):,}.",
@@ -2374,7 +2454,7 @@ with tab4:
           "Detalle de las causas de esta diferencia:\n"
           "1. **Registros en `usuarios_miaa_conmedidor` con etapa `'1'` sin"
           " correspondencia en etapa `'1'` de `medidores_inteligentes` (por"
-          " `Cliente` o serie):**"
+          " `Cliente` o `_Serie` / `serie`):**"
           f" **{len(df_u1_sin_match_mi):,}** registros.\n"
           "2. **Registros con etapa `'1'` en `usuarios_miaa_conmedidor` que"
           " aparecen en `medidores_inteligentes` con etapa distinta de"
