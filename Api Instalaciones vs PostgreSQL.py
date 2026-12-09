@@ -1964,6 +1964,9 @@ with tab4:
       " y serie del medidor no)."
   )
 
+  if "auditoria_tab4_data" not in st.session_state:
+    st.session_state.auditoria_tab4_data = None
+
   if st.button(
       "Ejecutar Auditoría Completa (Cantidad, Ausentes, Etapas y Duplicados)",
       type="primary",
@@ -2037,21 +2040,16 @@ with tab4:
                     AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
                     AND TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
                 )
-                OR (
-                    (m.cliente IS NULL OR TRIM(CAST(m.cliente AS TEXT)) IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0'))
-                    AND (m.serie IS NULL OR TRIM(CAST(m.serie AS TEXT)) IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0'))
-                    AND TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
-                    AND TRIM(CAST(m.predio AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
-                )
             )
         """)
         df_ausentes_usuarios = pd.read_sql(
             query_ausentes_en_usuarios, con=conn_aud
         )
 
-        # Casos etapa = '2' en usuarios y etapa = '1' en medidores_inteligentes
-        query_u2_m1 = text("""
+        # Casos etapa = '2' en usuarios y etapa = '1' en medidores_inteligentes (por Cliente o por serie)
+        query_u2_m1_cli = text("""
             SELECT
+                'Por Cliente' AS criterio_cruce,
                 m.fid,
                 ST_AsText(m.geom) AS geom,
                 TRIM(CAST(m.predio AS TEXT)) AS predio,
@@ -2066,20 +2064,41 @@ with tab4:
                 m.colonia
             FROM "Medidores"."medidores_inteligentes" AS m
             INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
-                ON (
-                    TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-                    AND m.cliente IS NOT NULL
-                    AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                )
-                OR (
-                    TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
-                    AND m.serie IS NOT NULL
-                    AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                )
-            WHERE TRIM(CAST(u.etapa AS TEXT)) = '2'
+                ON TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+            WHERE m.cliente IS NOT NULL
+              AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+              AND TRIM(CAST(u.etapa AS TEXT)) = '2'
               AND TRIM(CAST(m.etapa AS TEXT)) = '1'
         """)
-        df_u2_m1 = pd.read_sql(query_u2_m1, con=conn_aud)
+        df_u2_m1_cli = pd.read_sql(query_u2_m1_cli, con=conn_aud)
+
+        query_u2_m1_ser = text("""
+            SELECT
+                'Por Serie' AS criterio_cruce,
+                m.fid,
+                ST_AsText(m.geom) AS geom,
+                TRIM(CAST(m.predio AS TEXT)) AS predio,
+                TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
+                m.cliente AS cliente_mi,
+                u."Cliente" AS cliente_u,
+                m.serie AS serie_mi,
+                u."_Serie" AS serie_u,
+                TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
+                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
+                m.domicilio,
+                m.colonia
+            FROM "Medidores"."medidores_inteligentes" AS m
+            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
+                ON TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+            WHERE m.serie IS NOT NULL
+              AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+              AND TRIM(CAST(u.etapa AS TEXT)) = '2'
+              AND TRIM(CAST(m.etapa AS TEXT)) = '1'
+        """)
+        df_u2_m1_ser = pd.read_sql(query_u2_m1_ser, con=conn_aud)
+        df_u2_m1 = pd.concat([df_u2_m1_cli, df_u2_m1_ser], ignore_index=True).drop_duplicates(
+            subset=["fid", "cliente_mi", "serie_mi"]
+        )
 
         # Clientes duplicados en usuarios_miaa_conmedidor y medidores_inteligentes
         df_dup_cliente_u = pd.read_sql(
@@ -2149,7 +2168,7 @@ with tab4:
             con=conn_aud,
         )
 
-        # Análisis de diferencia de Etapa 1 entre usuarios_miaa_conmedidor y medidores_inteligentes
+        # Registros en usuarios_miaa_conmedidor con etapa = '1' sin correspondencia en etapa = '1' de medidores_inteligentes
         query_u1_sin_match_mi = text(f"""
             SELECT {cols_u_wkt}
             FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
@@ -2176,6 +2195,7 @@ with tab4:
             query_u1_sin_match_mi, con=conn_aud
         )
 
+        # Registros con etapa = '1' en usuarios que aparecen en medidores_inteligentes con etapa distinta de '1'
         query_u1_en_mi_otra_etapa = text("""
             SELECT
                 TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
@@ -2189,258 +2209,289 @@ with tab4:
                 ST_AsText(m.geom) AS geom_mi
             FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
             INNER JOIN "Medidores"."medidores_inteligentes" AS m
-                ON (
-                    TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-                    AND u."Cliente" IS NOT NULL
-                    AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                )
-                OR (
-                    TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
-                    AND u."_Serie" IS NOT NULL
-                    AND TRIM(CAST(u."_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                )
-            WHERE TRIM(CAST(u.etapa AS TEXT)) = '1'
+                ON TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+            WHERE u."Cliente" IS NOT NULL
+              AND TRIM(CAST(u."Cliente" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+              AND TRIM(CAST(u.etapa AS TEXT)) = '1'
               AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '1')
         """)
         df_u1_en_mi_otra_etapa = pd.read_sql(
             query_u1_en_mi_otra_etapa, con=conn_aud
         )
 
-      c_a1, c_a2, c_a3, c_a4 = st.columns(4)
-      with c_a1:
-        st.markdown(
-            f"""
-                <div class="metric-card">
-                    <div class="metric-content">
-                        <div class="metric-title">TOTAL MEDIDORES INTELIGENTES</div>
-                        <div class="metric-value">{total_mi_aud:,}</div>
-                    </div>
-                </div>
-            """,
-            unsafe_allow_html=True,
-        )
-      with c_a2:
-        st.markdown(
-            f"""
-                <div class="metric-card">
-                    <div class="metric-content">
-                        <div class="metric-title">NO APARECEN EN USUARIOS</div>
-                        <div class="metric-value">{len(df_ausentes_usuarios):,}</div>
-                    </div>
-                </div>
-            """,
-            unsafe_allow_html=True,
-        )
-      with c_a3:
-        st.markdown(
-            f"""
-                <div class="metric-card">
-                    <div class="metric-content">
-                        <div class="metric-title">ETAPA 1 (USUARIOS VS MI)</div>
-                        <div class="metric-value" style="font-size: 16px; margin-top: 2px;">U: {total_u_e1:,} | MI: {total_mi_e1:,}</div>
-                    </div>
-                </div>
-            """,
-            unsafe_allow_html=True,
-        )
-      with c_a4:
-        st.markdown(
-            f"""
-                <div class="metric-card">
-                    <div class="metric-content">
-                        <div class="metric-title">USUARIOS ETAPA 2 / MI ETAPA 1</div>
-                        <div class="metric-value">{len(df_u2_m1):,}</div>
-                    </div>
-                </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-      st.markdown(
-          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      st.session_state.auditoria_tab4_data = {
+          "total_mi_aud": total_mi_aud,
+          "total_u_e1": total_u_e1,
+          "total_mi_e1": total_mi_e1,
+          "df_etapas_mi": df_etapas_mi,
+          "df_ausentes_usuarios": df_ausentes_usuarios,
+          "df_u2_m1": df_u2_m1,
+          "df_dup_cliente_u": df_dup_cliente_u,
+          "df_dup_cliente_m": df_dup_cliente_m,
+          "df_dup_serie_u": df_dup_serie_u,
+          "df_dup_serie_m": df_dup_serie_m,
+          "df_u1_sin_match_mi": df_u1_sin_match_mi,
+          "df_u1_en_mi_otra_etapa": df_u1_en_mi_otra_etapa,
+          "ejecutado_en": datetime.now(ZONA_MEXICO).strftime("%H:%M:%S"),
+      }
+      agregar_log(
+          "✅ [AUDITORÍA TAB 4] Auditoría completa ejecutada correctamente."
       )
-
-      # Explicación de Etapa 1 considerando que Predio_Viv sí puede repetirse, pero Cliente y serie no
-      diferencia_e1 = total_u_e1 - total_mi_e1
-      with st.container(border=True):
-        st.markdown(
-            "#### 📌 ¿Por qué existen más registros con Etapa 1 en"
-            " `usuarios_miaa_conmedidor` que en `medidores_inteligentes`?"
-        )
-        st.markdown(
-            "El campo `Predio_Viv` **sí puede repetirse** entre distintos"
-            " clientes/unidades, pero **cada `Cliente` y cada número de serie"
-            " de medidor debe ser único**.\n"
-            f"- **Etapa 1 en `usuarios_miaa_conmedidor`:** **{total_u_e1:,}**\n"
-            f"- **Etapa 1 en `medidores_inteligentes`:** **{total_mi_e1:,}**\n"
-            f"- **Diferencia neta (`usuarios` − `medidores_inteligentes`):**"
-            f" **{diferencia_e1:+,}**"
-        )
-        st.markdown(
-            "Detalle de las causas de esta diferencia:\n"
-            "1. **Registros en `usuarios_miaa_conmedidor` con etapa `'1'` sin"
-            " correspondencia en etapa `'1'` de `medidores_inteligentes` (por"
-            " `Cliente` o serie):**"
-            f" **{len(df_u1_sin_match_mi):,}** registros.\n"
-            "2. **Registros con etapa `'1'` en `usuarios_miaa_conmedidor` que"
-            " aparecen en `medidores_inteligentes` con etapa distinta de"
-            " `'1'`:**"
-            f" **{len(df_u1_en_mi_otra_etapa):,}** registros.\n"
-            "3. **Incumplimiento de unicidad de `Cliente` o número de serie**"
-            " (ver tablas de duplicados abajo)."
-        )
-
-        if not df_u1_sin_match_mi.empty:
-          st.markdown(
-              "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` sin"
-              " pareja en Etapa 1 de `medidores_inteligentes`:"
-          )
-          st.dataframe(df_u1_sin_match_mi, use_container_width=True, height=260)
-
-        if not df_u1_en_mi_otra_etapa.empty:
-          st.markdown(
-              "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` cuya"
-              " pareja en `medidores_inteligentes` tiene otra etapa:"
-          )
-          st.dataframe(
-              df_u1_en_mi_otra_etapa, use_container_width=True, height=260
-          )
-
-      st.markdown(
-          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
-      )
-
-      # Control de unicidad de Cliente y serie en ambas tablas
-      with st.container(border=True):
-        st.markdown(
-            "#### 🚫 Control de Unicidad: `Cliente` Repetidos y Números de"
-            " Serie Repetidos"
-        )
-        st.markdown(
-            "Verifica que ningún número de **`Cliente`** esté repetido y que"
-            " ningún **número de serie de medidor** (`_Serie` / `serie`) se"
-            " repita o pertenezca a más de un cliente."
-        )
-
-        col_u_dup1, col_u_dup2 = st.columns(2)
-        with col_u_dup1:
-          st.markdown(
-              "##### 👤 `Cliente` repetidos en `usuarios_miaa_conmedidor`:"
-          )
-          if df_dup_cliente_u.empty:
-            st.success("Sin números de Cliente repetidos en usuarios.")
-          else:
-            st.warning(
-                f"Se encontraron **{len(df_dup_cliente_u):,}** números de"
-                " Cliente repetidos."
-            )
-            st.dataframe(df_dup_cliente_u, use_container_width=True, height=240)
-
-        with col_u_dup2:
-          st.markdown(
-              "##### 👤 `Cliente` repetidos en `medidores_inteligentes`:"
-          )
-          if df_dup_cliente_m.empty:
-            st.success(
-                "Sin números de Cliente repetidos en medidores_inteligentes."
-            )
-          else:
-            st.warning(
-                f"Se encontraron **{len(df_dup_cliente_m):,}** números de"
-                " Cliente repetidos."
-            )
-            st.dataframe(df_dup_cliente_m, use_container_width=True, height=240)
-
-        st.markdown(
-            "<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True
-        )
-
-        col_s_dup1, col_s_dup2 = st.columns(2)
-        with col_s_dup1:
-          st.markdown(
-              "##### 🔢 Números de Serie (`_Serie`) repetidos en"
-              " `usuarios_miaa_conmedidor`:"
-          )
-          if df_dup_serie_u.empty:
-            st.success("Sin números de serie repetidos en usuarios.")
-          else:
-            st.warning(
-                f"Se encontraron **{len(df_dup_serie_u):,}** números de serie"
-                " repetidos."
-            )
-            st.dataframe(df_dup_serie_u, use_container_width=True, height=240)
-
-        with col_s_dup2:
-          st.markdown(
-              "##### 🔢 Números de Serie (`serie`) repetidos en"
-              " `medidores_inteligentes`:"
-          )
-          if df_dup_serie_m.empty:
-            st.success(
-                "Sin números de serie repetidos en medidores_inteligentes."
-            )
-          else:
-            st.warning(
-                f"Se encontraron **{len(df_dup_serie_m):,}** números de serie"
-                " repetidos."
-            )
-            st.dataframe(df_dup_serie_m, use_container_width=True, height=240)
-
-      st.markdown(
-          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
-      )
-
-      st.markdown(
-          "##### 📊 Cantidad de registros en `medidores_inteligentes` por"
-          " etapa:"
-      )
-      st.dataframe(df_etapas_mi, use_container_width=True)
-
-      st.markdown(
-          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
-      )
-
-      st.markdown(
-          "##### 📋 Medidores de `medidores_inteligentes` que NO aparecen en"
-          " `usuarios_miaa_conmedidor`:"
-      )
-      if df_ausentes_usuarios.empty:
-        st.success(
-            "Todos los medidores de `medidores_inteligentes` aparecen en"
-            " `usuarios_miaa_conmedidor`."
-        )
-      else:
-        st.warning(
-            f"Cantidad de medidores que NO aparecen en"
-            f" `usuarios_miaa_conmedidor`: **{len(df_ausentes_usuarios):,}**"
-        )
-        st.dataframe(
-            df_ausentes_usuarios, use_container_width=True, height=320
-        )
-
-      st.markdown(
-          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
-      )
-
-      st.markdown(
-          "##### ⚠️ Registros con `etapa = '2'` en `usuarios_miaa_conmedidor`"
-          " y `etapa = '1'` en `medidores_inteligentes`:"
-      )
-      if df_u2_m1.empty:
-        st.info(
-            "No hay registros que cumplan exactamente `usuarios.etapa = '2'` y"
-            " `medidores_inteligentes.etapa = '1'`."
-        )
-      else:
-        st.warning(
-            f"Se encontraron **{len(df_u2_m1):,}** registros en"
-            " `usuarios_miaa_conmedidor` con etapa `'2'` que en"
-            " `medidores_inteligentes` están en etapa `'1'`."
-        )
-        st.dataframe(df_u2_m1, use_container_width=True, height=300)
 
     except Exception as e:
-      st.error(f"Error al ejecutar la auditoría en la pestaña 4: {e}")
+      st.error(f"❌ Error al ejecutar la auditoría en la pestaña 4: {e}")
+      agregar_log(f"❌ [ERROR AUDITORÍA TAB 4] {e}")
+
+  # Renderizar resultados guardados en session_state para que persistan en reruns
+  aud_data = st.session_state.auditoria_tab4_data
+  if aud_data is not None:
+    total_mi_aud = aud_data["total_mi_aud"]
+    total_u_e1 = aud_data["total_u_e1"]
+    total_mi_e1 = aud_data["total_mi_e1"]
+    df_etapas_mi = aud_data["df_etapas_mi"]
+    df_ausentes_usuarios = aud_data["df_ausentes_usuarios"]
+    df_u2_m1 = aud_data["df_u2_m1"]
+    df_dup_cliente_u = aud_data["df_dup_cliente_u"]
+    df_dup_cliente_m = aud_data["df_dup_cliente_m"]
+    df_dup_serie_u = aud_data["df_dup_serie_u"]
+    df_dup_serie_m = aud_data["df_dup_serie_m"]
+    df_u1_sin_match_mi = aud_data["df_u1_sin_match_mi"]
+    df_u1_en_mi_otra_etapa = aud_data["df_u1_en_mi_otra_etapa"]
+
+    st.success(
+        f"Auditoría actualizada a las **{aud_data['ejecutado_en']}**."
+    )
+
+    c_a1, c_a2, c_a3, c_a4 = st.columns(4)
+    with c_a1:
+      st.markdown(
+          f"""
+              <div class="metric-card">
+                  <div class="metric-content">
+                      <div class="metric-title">TOTAL MEDIDORES INTELIGENTES</div>
+                      <div class="metric-value">{total_mi_aud:,}</div>
+                  </div>
+              </div>
+          """,
+          unsafe_allow_html=True,
+      )
+    with c_a2:
+      st.markdown(
+          f"""
+              <div class="metric-card">
+                  <div class="metric-content">
+                      <div class="metric-title">NO APARECEN EN USUARIOS</div>
+                      <div class="metric-value">{len(df_ausentes_usuarios):,}</div>
+                  </div>
+              </div>
+          """,
+          unsafe_allow_html=True,
+      )
+    with c_a3:
+      st.markdown(
+          f"""
+              <div class="metric-card">
+                  <div class="metric-content">
+                      <div class="metric-title">ETAPA 1 (USUARIOS VS MI)</div>
+                      <div class="metric-value" style="font-size: 16px; margin-top: 2px;">U: {total_u_e1:,} | MI: {total_mi_e1:,}</div>
+                  </div>
+              </div>
+          """,
+          unsafe_allow_html=True,
+      )
+    with c_a4:
+      st.markdown(
+          f"""
+              <div class="metric-card">
+                  <div class="metric-content">
+                      <div class="metric-title">USUARIOS ETAPA 2 / MI ETAPA 1</div>
+                      <div class="metric-value">{len(df_u2_m1):,}</div>
+                  </div>
+              </div>
+          """,
+          unsafe_allow_html=True,
+      )
+
+    st.markdown(
+        "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+    )
+
+    diferencia_e1 = total_u_e1 - total_mi_e1
+    with st.container(border=True):
+      st.markdown(
+          "#### 📌 ¿Por qué existen más registros con Etapa 1 en"
+          " `usuarios_miaa_conmedidor` que en `medidores_inteligentes`?"
+      )
+      st.markdown(
+          "El campo `Predio_Viv` **sí puede repetirse** entre distintos"
+          " clientes/unidades, pero **cada `Cliente` y cada número de serie"
+          " de medidor debe ser único**.\n"
+          f"- **Etapa 1 en `usuarios_miaa_conmedidor`:** **{total_u_e1:,}**\n"
+          f"- **Etapa 1 en `medidores_inteligentes`:** **{total_mi_e1:,}**\n"
+          f"- **Diferencia neta (`usuarios` − `medidores_inteligentes`):**"
+          f" **{diferencia_e1:+,}**"
+      )
+      st.markdown(
+          "Detalle de las causas de esta diferencia:\n"
+          "1. **Registros en `usuarios_miaa_conmedidor` con etapa `'1'` sin"
+          " correspondencia en etapa `'1'` de `medidores_inteligentes` (por"
+          " `Cliente` o serie):**"
+          f" **{len(df_u1_sin_match_mi):,}** registros.\n"
+          "2. **Registros con etapa `'1'` en `usuarios_miaa_conmedidor` que"
+          " aparecen en `medidores_inteligentes` con etapa distinta de"
+          " `'1'`:**"
+          f" **{len(df_u1_en_mi_otra_etapa):,}** registros.\n"
+          "3. **Incumplimiento de unicidad de `Cliente` o número de serie**"
+          " (ver tablas de duplicados abajo)."
+      )
+
+      if not df_u1_sin_match_mi.empty:
+        st.markdown(
+            "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` sin"
+            " pareja en Etapa 1 de `medidores_inteligentes`:"
+        )
+        st.dataframe(df_u1_sin_match_mi, use_container_width=True, height=260)
+
+      if not df_u1_en_mi_otra_etapa.empty:
+        st.markdown(
+            "##### 📋 Registros Etapa 1 en `usuarios_miaa_conmedidor` cuya"
+            " pareja en `medidores_inteligentes` tiene otra etapa:"
+        )
+        st.dataframe(
+            df_u1_en_mi_otra_etapa, use_container_width=True, height=260
+        )
+
+    st.markdown(
+        "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+    )
+
+    with st.container(border=True):
+      st.markdown(
+          "#### 🚫 Control de Unicidad: `Cliente` Repetidos y Números de"
+          " Serie Repetidos"
+      )
+      st.markdown(
+          "Verifica que ningún número de **`Cliente`** esté repetido y que"
+          " ningún **número de serie de medidor** (`_Serie` / `serie`) se"
+          " repita o pertenezca a más de un cliente."
+      )
+
+      col_u_dup1, col_u_dup2 = st.columns(2)
+      with col_u_dup1:
+        st.markdown(
+            "##### 👤 `Cliente` repetidos en `usuarios_miaa_conmedidor`:"
+        )
+        if df_dup_cliente_u.empty:
+          st.success("Sin números de Cliente repetidos en usuarios.")
+        else:
+          st.warning(
+              f"Se encontraron **{len(df_dup_cliente_u):,}** números de"
+              " Cliente repetidos."
+          )
+          st.dataframe(df_dup_cliente_u, use_container_width=True, height=240)
+
+      with col_u_dup2:
+        st.markdown(
+            "##### 👤 `Cliente` repetidos en `medidores_inteligentes`:"
+        )
+        if df_dup_cliente_m.empty:
+          st.success(
+              "Sin números de Cliente repetidos en medidores_inteligentes."
+          )
+        else:
+          st.warning(
+              f"Se encontraron **{len(df_dup_cliente_m):,}** números de"
+              " Cliente repetidos."
+          )
+          st.dataframe(df_dup_cliente_m, use_container_width=True, height=240)
+
+      st.markdown(
+          "<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True
+      )
+
+      col_s_dup1, col_s_dup2 = st.columns(2)
+      with col_s_dup1:
+        st.markdown(
+            "##### 🔢 Números de Serie (`_Serie`) repetidos en"
+            " `usuarios_miaa_conmedidor`:"
+        )
+        if df_dup_serie_u.empty:
+          st.success("Sin números de serie repetidos en usuarios.")
+        else:
+          st.warning(
+              f"Se encontraron **{len(df_dup_serie_u):,}** números de serie"
+              " repetidos."
+          )
+          st.dataframe(df_dup_serie_u, use_container_width=True, height=240)
+
+      with col_s_dup2:
+        st.markdown(
+            "##### 🔢 Números de Serie (`serie`) repetidos en"
+            " `medidores_inteligentes`:"
+        )
+        if df_dup_serie_m.empty:
+          st.success(
+              "Sin números de serie repetidos en medidores_inteligentes."
+          )
+        else:
+          st.warning(
+              f"Se encontraron **{len(df_dup_serie_m):,}** números de serie"
+              " repetidos."
+          )
+          st.dataframe(df_dup_serie_m, use_container_width=True, height=240)
+
+    st.markdown(
+        "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+    )
+
+    st.markdown(
+        "##### 📊 Cantidad de registros en `medidores_inteligentes` por"
+        " etapa:"
+    )
+    st.dataframe(df_etapas_mi, use_container_width=True)
+
+    st.markdown(
+        "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+    )
+
+    st.markdown(
+        "##### 📋 Medidores de `medidores_inteligentes` que NO aparecen en"
+        " `usuarios_miaa_conmedidor`:"
+    )
+    if df_ausentes_usuarios.empty:
+      st.success(
+          "Todos los medidores de `medidores_inteligentes` aparecen en"
+          " `usuarios_miaa_conmedidor`."
+      )
+    else:
+      st.warning(
+          f"Cantidad de medidores que NO aparecen en"
+          f" `usuarios_miaa_conmedidor`: **{len(df_ausentes_usuarios):,}**"
+      )
+      st.dataframe(
+          df_ausentes_usuarios, use_container_width=True, height=320
+      )
+
+    st.markdown(
+        "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+    )
+
+    st.markdown(
+        "##### ⚠️ Registros con `etapa = '2'` en `usuarios_miaa_conmedidor`"
+        " y `etapa = '1'` en `medidores_inteligentes`:"
+    )
+    if df_u2_m1.empty:
+      st.info(
+          "No hay registros que cumplan exactamente `usuarios.etapa = '2'` y"
+          " `medidores_inteligentes.etapa = '1'`."
+      )
+    else:
+      st.warning(
+          f"Se encontraron **{len(df_u2_m1):,}** registros en"
+          " `usuarios_miaa_conmedidor` con etapa `'2'` que en"
+          " `medidores_inteligentes` están en etapa `'1'`."
+      )
+      st.dataframe(df_u2_m1, use_container_width=True, height=300)
 
   st.markdown(
       "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
@@ -2477,18 +2528,9 @@ with tab4:
                         UPDATE "Medidores"."medidores_inteligentes" AS m
                         SET etapa = '2'
                         FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                        WHERE (
-                            (
-                                TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-                                AND m.cliente IS NOT NULL
-                                AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                            )
-                            OR (
-                                TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
-                                AND m.serie IS NOT NULL
-                                AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                            )
-                        )
+                        WHERE TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                          AND m.cliente IS NOT NULL
+                          AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
                           AND TRIM(CAST(u.etapa AS TEXT)) = '2'
                           AND TRIM(CAST(m.etapa AS TEXT)) = '1'
                     """)
@@ -2505,6 +2547,7 @@ with tab4:
               f"¡Se actualizaron **{filas_al:,}** registros en"
               " `medidores_inteligentes` a etapa `'2'`!"
           )
+          st.session_state.auditoria_tab4_data = None
           st.rerun()
         except Exception as e:
           st.error(f"Error al alinear etapas: {e}")
