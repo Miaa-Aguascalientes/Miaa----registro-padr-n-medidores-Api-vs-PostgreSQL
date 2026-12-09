@@ -180,21 +180,62 @@ def construir_select_geom_wkt(engine_pg, schema, table, alias="t"):
   return ", ".join(select_parts)
 
 
-def obtener_columnas_tabla(engine_pg, schema, table):
+def obtener_columnas_y_tipos_tabla(engine_pg, schema, table):
   query_cols = text("""
-        SELECT column_name
+        SELECT column_name, data_type
         FROM information_schema.columns
         WHERE table_schema = :schema
           AND table_name = :table
         ORDER BY ordinal_position
     """)
   with engine_pg.connect() as conn:
-    return [
-        row[0]
-        for row in conn.execute(
-            query_cols, {"schema": schema, "table": table}
-        ).fetchall()
-    ]
+    rows = conn.execute(
+        query_cols, {"schema": schema, "table": table}
+    ).fetchall()
+  return {r[0]: r[1].lower() for r in rows}
+
+
+def _expresion_select_casteada(col_name, pg_type, alias="s"):
+  expr = f'{alias}."{col_name}"'
+  if "double precision" in pg_type or "real" in pg_type or "numeric" in pg_type:
+    pg_target = "DOUBLE PRECISION" if "double" in pg_type else ("REAL" if "real" in pg_type else "NUMERIC")
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(REPLACE(TRIM(CAST({expr} AS TEXT)), ',', '') AS {pg_target}) END"
+    )
+  if "bigint" in pg_type:
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS BIGINT) END"
+    )
+  if "integer" in pg_type or "smallint" in pg_type:
+    pg_target = "INTEGER" if "integer" in pg_type else "SMALLINT"
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(CAST(TRIM(CAST({expr} AS TEXT)) AS NUMERIC) AS {pg_target}) END"
+    )
+  if "timestamp with time zone" in pg_type:
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITH TIME ZONE) END"
+    )
+  if "timestamp without time zone" in pg_type:
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS TIMESTAMP WITHOUT TIME ZONE) END"
+    )
+  if "date" in pg_type and "time" not in pg_type:
+    return (
+        f"CASE WHEN {expr} IS NULL OR TRIM(CAST({expr} AS TEXT)) = '' "
+        f"OR LOWER(TRIM(CAST({expr} AS TEXT))) IN ('none', 'nan', 'null') "
+        f"THEN NULL ELSE CAST(TRIM(CAST({expr} AS TEXT)) AS DATE) END"
+    )
+  return expr
 
 
 def calcular_candidatos_sheets_etapa2(engine_pg):
@@ -206,6 +247,7 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
         "candidatos": 0,
         "omitidos_existentes_o_duplicados": 0,
         "df_insertar": pd.DataFrame(),
+        "tipos_pg_tabla": {},
     }
 
   df_s2.columns = [str(c).strip() for c in df_s2.columns]
@@ -242,9 +284,10 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
   c_geom = pick_col("geom", "Geom", "wkt", "WKT")
 
   invalidos = {"", "none", "nan", "null", "0"}
-  cols_pg_tabla = set(
-      obtener_columnas_tabla(engine_pg, "Usuarios", "usuarios_miaa_conmedidor")
+  tipos_pg_tabla = obtener_columnas_y_tipos_tabla(
+      engine_pg, "Usuarios", "usuarios_miaa_conmedidor"
   )
+  cols_pg_tabla = set(tipos_pg_tabla.keys())
 
   with engine_pg.connect() as conn_s2:
     df_exist = pd.read_sql(
@@ -309,11 +352,7 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
 
     item = {}
     if "Cliente" in cols_pg_tabla:
-      item["Cliente"] = (
-          int(float(cli_val))
-          if cli_val.replace(".", "", 1).isdigit()
-          else (cli_val if cli_val else None)
-      )
+      item["Cliente"] = cli_val if cli_val else None
     if "Predio_Viv" in cols_pg_tabla:
       item["Predio_Viv"] = pred_val if pred_val else None
     if "_Serie" in cols_pg_tabla:
@@ -335,22 +374,16 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
           str(row[c_tipo]).strip() if pd.notna(row[c_tipo]) else None
       )
     if "_Lectura_actual" in cols_pg_tabla and c_lec:
-      try:
-        item["_Lectura_actual"] = (
-            float(row[c_lec]) if pd.notna(row[c_lec]) else None
-        )
-      except Exception:
-        item["_Lectura_actual"] = None
+      lec_str = str(row[c_lec]).strip() if pd.notna(row[c_lec]) else ""
+      item["_Lectura_actual"] = lec_str if lec_str else None
     if "_Fecha_registro" in cols_pg_tabla and c_freg:
-      item["_Fecha_registro"] = (
-          str(row[c_freg]).strip() if pd.notna(row[c_freg]) else None
-      )
+      freg_str = str(row[c_freg]).strip() if pd.notna(row[c_freg]) else ""
+      item["_Fecha_registro"] = freg_str if freg_str else None
     if "_Fecha_instalacion" in cols_pg_tabla and c_fins:
-      item["_Fecha_instalacion"] = (
-          str(row[c_fins]).strip() if pd.notna(row[c_fins]) else None
-      )
+      fins_str = str(row[c_fins]).strip() if pd.notna(row[c_fins]) else ""
+      item["_Fecha_instalacion"] = fins_str if fins_str else None
     if "_Ultima_actualizacion" in cols_pg_tabla:
-      item["_Ultima_actualizacion"] = ahora_mx
+      item["_Ultima_actualizacion"] = ahora_mx.isoformat()
     if "etapa" in cols_pg_tabla:
       item["etapa"] = etapa_val
     if "geom" in cols_pg_tabla and c_geom and pd.notna(row[c_geom]):
@@ -373,6 +406,7 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
       "omitidos_existentes_o_duplicados": omitidos,
       "df_insertar": df_ins,
       "cols_pg_tabla": cols_pg_tabla,
+      "tipos_pg_tabla": tipos_pg_tabla,
   }
 
 
@@ -1866,6 +1900,13 @@ with tab3:
               engine_pg = obtener_motor_postgres()
               df_ins = prev_s2["df_insertar"].copy()
               cols_pg_tabla = prev_s2["cols_pg_tabla"]
+              tipos_pg_tabla = prev_s2.get("tipos_pg_tabla", {})
+
+              for col_tmp in df_ins.columns:
+                if col_tmp not in ("geom_wkt", "geom_hex"):
+                  df_ins[col_tmp] = df_ins[col_tmp].where(
+                      pd.notna(df_ins[col_tmp]), None
+                  )
 
               df_ins.to_sql(
                   "_staging_sheets_etapa2_insert",
@@ -1889,7 +1930,12 @@ with tab3:
               )
 
               dest_list = [f'"{c}"' for c in cols_destino]
-              sel_list = [f's."{c}"' for c in cols_destino]
+              sel_list = [
+                  _expresion_select_casteada(
+                      c, tipos_pg_tabla.get(c, "text"), alias="s"
+                  )
+                  for c in cols_destino
+              ]
 
               if tiene_geom_wkt or tiene_geom_hex:
                 dest_list.append('"geom"')
