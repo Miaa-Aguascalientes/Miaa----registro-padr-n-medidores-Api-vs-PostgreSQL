@@ -950,10 +950,11 @@ st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 # ==========================================
 # 9. PESTAÑAS DE LA APLICACIÓN
 # ==========================================
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "🚰 Panel Principal y Gestión",
     "📋 Tablas de Datos (PostgreSQL y API)",
     "🛠️ Gestión Medidores Inteligentes",
+    "🔎 Auditoría Medidores vs Usuarios",
 ])
 
 with tab1:
@@ -1948,3 +1949,273 @@ with tab3:
     st.warning(
         f"No se pudo cargar la vista previa de `medidores_inteligentes`: {e}"
     )
+
+with tab4:
+  st.subheader(
+      "🔎 Auditoría Integral: medidores_inteligentes vs"
+      " usuarios_miaa_conmedidor"
+  )
+  st.markdown(
+      "Revisa la cantidad total de medidores en `medidores_inteligentes`,"
+      " cuántos no aparecen en `usuarios_miaa_conmedidor` y los casos donde"
+      " un registro figura en **etapa 2** en `usuarios_miaa_conmedidor` pero"
+      " aparece en **etapa 1** (o distinta de `'2'`) en"
+      " `medidores_inteligentes`."
+  )
+
+  if st.button(
+      "Ejecutar Auditoría Completa (Cantidad, Ausentes y Etapas)",
+      type="primary",
+      key="btn_auditoria_tab4",
+      use_container_width=True,
+  ):
+    try:
+      engine_pg = obtener_motor_postgres()
+      cols_m_wkt = construir_select_geom_wkt(
+          engine_pg, "Medidores", "medidores_inteligentes", alias="m"
+      )
+
+      with engine_pg.connect() as conn_aud:
+        total_mi_aud = (
+            conn_aud.execute(
+                text('SELECT COUNT(*) FROM "Medidores"."medidores_inteligentes"')
+            ).scalar()
+            or 0
+        )
+
+        df_etapas_mi = pd.read_sql(
+            text("""
+                SELECT COALESCE(NULLIF(TRIM(CAST(etapa AS TEXT)), ''), 'Sin etapa') AS etapa_mi,
+                       COUNT(*) AS total_registros
+                FROM "Medidores"."medidores_inteligentes"
+                GROUP BY 1
+                ORDER BY 1
+            """),
+            con=conn_aud,
+        )
+
+        query_ausentes_en_usuarios = text(f"""
+            SELECT {cols_m_wkt}
+            FROM "Medidores"."medidores_inteligentes" AS m
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+                WHERE TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+                  AND TRIM(CAST(m.predio AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+            )
+        """)
+        df_ausentes_usuarios = pd.read_sql(
+            query_ausentes_en_usuarios, con=conn_aud
+        )
+
+        query_u2_m1 = text(f"""
+            SELECT
+                m.fid,
+                ST_AsText(m.geom) AS geom,
+                TRIM(CAST(m.predio AS TEXT)) AS predio,
+                m.cliente AS cliente_mi,
+                u."Cliente" AS cliente_u,
+                m.serie AS serie_mi,
+                u."_Serie" AS serie_u,
+                TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
+                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
+                m.domicilio,
+                m.colonia
+            FROM "Medidores"."medidores_inteligentes" AS m
+            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
+                ON TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+            WHERE TRIM(CAST(u.etapa AS TEXT)) = '2'
+              AND TRIM(CAST(m.etapa AS TEXT)) = '1'
+        """)
+        df_u2_m1 = pd.read_sql(query_u2_m1, con=conn_aud)
+
+        query_u2_m_no2 = text(f"""
+            SELECT
+                m.fid,
+                ST_AsText(m.geom) AS geom,
+                TRIM(CAST(m.predio AS TEXT)) AS predio,
+                m.cliente AS cliente_mi,
+                u."Cliente" AS cliente_u,
+                m.serie AS serie_mi,
+                u."_Serie" AS serie_u,
+                COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
+                TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
+                m.domicilio,
+                m.colonia
+            FROM "Medidores"."medidores_inteligentes" AS m
+            INNER JOIN "Usuarios"."usuarios_miaa_conmedidor" AS u
+                ON TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+            WHERE TRIM(CAST(u.etapa AS TEXT)) = '2'
+              AND (m.etapa IS NULL OR TRIM(CAST(m.etapa AS TEXT)) != '2')
+        """)
+        df_u2_m_no2 = pd.read_sql(query_u2_m_no2, con=conn_aud)
+
+      c_a1, c_a2, c_a3, c_a4 = st.columns(4)
+      with c_a1:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">TOTAL MEDIDORES INTELIGENTES</div>
+                        <div class="metric-value">{total_mi_aud:,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+      with c_a2:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">NO APARECEN EN USUARIOS</div>
+                        <div class="metric-value">{len(df_ausentes_usuarios):,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+      with c_a3:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">USUARIOS ETAPA 2 / MI ETAPA 1</div>
+                        <div class="metric-value">{len(df_u2_m1):,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+      with c_a4:
+        st.markdown(
+            f"""
+                <div class="metric-card">
+                    <div class="metric-content">
+                        <div class="metric-title">USUARIOS ETAPA 2 / MI != 2</div>
+                        <div class="metric-value">{len(df_u2_m_no2):,}</div>
+                    </div>
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+      st.markdown(
+          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      )
+
+      st.markdown(
+          "##### 📊 Cantidad de registros en `medidores_inteligentes` por"
+          " etapa:"
+      )
+      st.dataframe(df_etapas_mi, use_container_width=True)
+
+      st.markdown(
+          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      )
+
+      st.markdown(
+          "##### 📋 Medidores de `medidores_inteligentes` que NO aparecen en"
+          " `usuarios_miaa_conmedidor`:"
+      )
+      if df_ausentes_usuarios.empty:
+        st.success(
+            "Todos los medidores de `medidores_inteligentes` aparecen en"
+            " `usuarios_miaa_conmedidor`."
+        )
+      else:
+        st.warning(
+            f"Cantidad de medidores que NO aparecen en"
+            f" `usuarios_miaa_conmedidor`: **{len(df_ausentes_usuarios):,}**"
+        )
+        st.dataframe(
+            df_ausentes_usuarios, use_container_width=True, height=320
+        )
+
+      st.markdown(
+          "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+      )
+
+      st.markdown(
+          "##### ⚠️ Registros con `etapa = '2'` en `usuarios_miaa_conmedidor`"
+          " y `etapa = '1'` en `medidores_inteligentes`:"
+      )
+      if df_u2_m1.empty:
+        st.info(
+            "No hay registros que cumplan exactamente `usuarios.etapa = '2'` y"
+            " `medidores_inteligentes.etapa = '1'`."
+        )
+      else:
+        st.warning(
+            f"Se encontraron **{len(df_u2_m1):,}** registros en"
+            " `usuarios_miaa_conmedidor` con etapa `'2'` que en"
+            " `medidores_inteligentes` están en etapa `'1'`."
+        )
+        st.dataframe(df_u2_m1, use_container_width=True, height=300)
+
+      if not df_u2_m_no2.empty and len(df_u2_m_no2) != len(df_u2_m1):
+        st.markdown(
+            "##### ℹ️ Otros casos con `etapa = '2'` en"
+            " `usuarios_miaa_conmedidor` y etapa distinta de `'2'` en"
+            " `medidores_inteligentes`:"
+        )
+        st.dataframe(df_u2_m_no2, use_container_width=True, height=260)
+
+    except Exception as e:
+      st.error(f"Error al ejecutar la auditoría en la pestaña 4: {e}")
+
+  st.markdown(
+      "<div style='margin-bottom: 15px;'></div>", unsafe_allow_html=True
+  )
+
+  with st.container(border=True):
+    st.markdown(
+        "#### 🔄 Alinear Etapa en `medidores_inteligentes` donde"
+        " `usuarios_miaa_conmedidor` está en Etapa '2' y `medidores_inteligentes`"
+        " en Etapa '1'"
+    )
+    confirmar_alinear_etapa = st.checkbox(
+        "⚠️ Confirmo que deseo actualizar `etapa = '2'` en"
+        " `medidores_inteligentes` para los predios que ya están en"
+        " `etapa = '2'` en `usuarios_miaa_conmedidor` y en `etapa = '1'` en"
+        " `medidores_inteligentes`",
+        key="chk_confirmar_alinear_u2_m1",
+    )
+    if st.button(
+        "Actualizar medidores_inteligentes a etapa = '2' (casos etapa 1 -> 2)",
+        type="primary",
+        key="btn_alinear_u2_m1",
+        use_container_width=True,
+    ):
+      if not confirmar_alinear_etapa:
+        st.error(
+            "Debes marcar la casilla de confirmación para aplicar la"
+            " actualización."
+        )
+      else:
+        try:
+          engine_pg = obtener_motor_postgres()
+          query_alinear = text("""
+                        UPDATE "Medidores"."medidores_inteligentes" AS m
+                        SET etapa = '2'
+                        FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+                        WHERE TRIM(CAST(u."Predio_Viv" AS TEXT)) = TRIM(CAST(m.predio AS TEXT))
+                          AND TRIM(CAST(u.etapa AS TEXT)) = '2'
+                          AND TRIM(CAST(m.etapa AS TEXT)) = '1'
+                    """)
+          with engine_pg.connect() as conn_al:
+            res_al = conn_al.execute(query_alinear)
+            conn_al.commit()
+            filas_al = res_al.rowcount if hasattr(res_al, "rowcount") else 0
+
+          agregar_log(
+              f"🔄 [ALINEACIÓN ETAPA] Se actualizaron {filas_al:,} registros"
+              " en medidores_inteligentes a etapa = '2'."
+          )
+          st.success(
+              f"¡Se actualizaron **{filas_al:,}** registros en"
+              " `medidores_inteligentes` a etapa `'2'`!"
+          )
+          st.rerun()
+        except Exception as e:
+          st.error(f"Error al alinear etapas: {e}")
