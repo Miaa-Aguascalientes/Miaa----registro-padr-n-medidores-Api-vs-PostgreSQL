@@ -248,11 +248,7 @@ def _expresion_select_casteada(col_name, pg_type, alias="s"):
 
 
 def calcular_candidatos_sheets_etapa2(engine_pg):
-  """Descarga la hoja etapa2 (gid=1668332296) y prepara todos los registros válidos para INSERT o UPDATE en usuarios_miaa_conmedidor.
-
-  No bloquea registros por ya existir en PostgreSQL: permite insertar nuevos y actualizar existentes
-  (incluso si se repite Cliente con Predio_Viv distinto).
-  """
+  """Descarga la hoja etapa2 (gid=1668332296) y prepara todos los registros válidos para INSERT o UPDATE en usuarios_miaa_conmedidor."""
   df_s2 = pd.read_csv(SHEET_ETAPA2_URL)
   if df_s2.empty:
     return {
@@ -376,7 +372,6 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
     if not tiene_cli and not tiene_pred and not tiene_ser:
       continue
 
-    # Evitar solo filas idénticas repetidas exactamente en la misma hoja
     clave_lote = (
         cli_key if tiene_cli else "",
         pred_key if tiene_pred else "",
@@ -471,7 +466,9 @@ def calcular_candidatos_sheets_etapa2(engine_pg):
   }
 
 
-def guardar_o_actualizar_sheets_etapa2(engine_pg, df_ins, cols_pg_tabla, tipos_pg_tabla):
+def guardar_o_actualizar_sheets_etapa2(
+    engine_pg, df_ins, cols_pg_tabla, tipos_pg_tabla
+):
   """Inserta registros nuevos y actualiza existentes en Usuarios.usuarios_miaa_conmedidor desde la tabla staging."""
   df_work = df_ins.copy()
   for col_tmp in df_work.columns:
@@ -542,13 +539,13 @@ def guardar_o_actualizar_sheets_etapa2(engine_pg, df_ins, cols_pg_tabla, tipos_p
   if tiene_geom_wkt or tiene_geom_hex:
     cols_a_actualizar.append("geom")
 
-  set_update_list = [f'"{c}" = EXCLUDED."{c}"' for c in cols_a_actualizar]
-  set_update_sql = ", ".join(set_update_list) if set_update_list else 'etapa = EXCLUDED.etapa'
-
   with engine_pg.connect() as conn_ins:
-    # 1) Actualizar registros existentes por (Cliente, Predio_Viv) si hay Predio_Viv
     actualizados_total = 0
-    if cols_a_actualizar and "Cliente" in cols_destino and "Predio_Viv" in cols_destino:
+    if (
+        cols_a_actualizar
+        and "Cliente" in cols_destino
+        and "Predio_Viv" in cols_destino
+    ):
       set_direct_list = []
       for c in cols_a_actualizar:
         if c == "geom":
@@ -588,7 +585,6 @@ def guardar_o_actualizar_sheets_etapa2(engine_pg, df_ins, cols_pg_tabla, tipos_p
           res_upd_par.rowcount if hasattr(res_upd_par, "rowcount") else 0
       )
 
-      # 2) Insertar los que no existían por (Cliente, Predio_Viv)
       query_ins_new = text(f"""
           INSERT INTO "Usuarios"."usuarios_miaa_conmedidor" ({", ".join(dest_list)})
           SELECT {", ".join(sel_list)}
@@ -624,6 +620,127 @@ def guardar_o_actualizar_sheets_etapa2(engine_pg, df_ins, cols_pg_tabla, tipos_p
     conn_ins.commit()
 
   return insertados_total, actualizados_total
+
+
+def consultar_duplicados_columna(engine_pg, columna):
+  """Devuelve DataFrame con los grupos duplicados, conteos de predios/clientes/series distintos y descripción."""
+  query_rows = text("""
+      SELECT
+          TRIM(CAST("Cliente" AS TEXT)) AS cli,
+          TRIM(CAST("Predio_Viv" AS TEXT)) AS pred,
+          TRIM(CAST("_Serie" AS TEXT)) AS ser
+      FROM "Usuarios"."usuarios_miaa_conmedidor"
+  """)
+  with engine_pg.connect() as conn_dup:
+    df_all = pd.read_sql(query_rows, con=conn_dup)
+
+  invalidos = {"", "none", "nan", "null", "0"}
+
+  def limpiar_col(s):
+    return s.fillna("").astype(str).str.strip()
+
+  df_all["cli_c"] = limpiar_col(df_all["cli"])
+  df_all["pred_c"] = limpiar_col(df_all["pred"])
+  df_all["ser_c"] = limpiar_col(df_all["ser"])
+
+  col_map = {"_Serie": "ser_c", "Predio_Viv": "pred_c", "Cliente": "cli_c"}
+  target_c = col_map[columna]
+
+  df_val = df_all[~df_all[target_c].str.lower().isin(invalidos)].copy()
+  if df_val.empty:
+    return pd.DataFrame()
+
+  conteos = df_val[target_c].value_counts()
+  dup_keys = set(conteos[conteos > 1].index)
+  if not dup_keys:
+    return pd.DataFrame()
+
+  df_dup_only = df_val[df_val[target_c].isin(dup_keys)].copy()
+
+  def distintos_limpios(series_vals):
+    vals = sorted(set(v for v in series_vals if v.lower() not in invalidos))
+    return len(vals), ", ".join(vals) if vals else "—"
+
+  registros_resumen = []
+  for key_val, grp in df_dup_only.groupby(target_c):
+    veces = len(grp)
+    n_cli, txt_cli = distintos_limpios(grp["cli_c"])
+    n_pred, txt_pred = distintos_limpios(grp["pred_c"])
+    n_ser, txt_ser = distintos_limpios(grp["ser_c"])
+
+    if columna == "Cliente":
+      detalle = (
+          f"Repetido {veces} veces: {n_pred} predio(s) distinto(s)"
+          f" ({txt_pred}) y {n_ser} serie(s) distinta(s) ({txt_ser})."
+      )
+    elif columna == "Predio_Viv":
+      detalle = (
+          f"Repetido {veces} veces: {n_cli} cliente(s) distinto(s)"
+          f" ({txt_cli}) y {n_ser} serie(s) distinta(s) ({txt_ser})."
+      )
+    else:
+      detalle = (
+          f"Serie repetida {veces} veces (NO debe repetirse): {n_cli}"
+          f" cliente(s) ({txt_cli}) y {n_pred} predio(s) ({txt_pred})."
+      )
+
+    registros_resumen.append({
+        columna: key_val,
+        "total_duplicados": veces,
+        "clientes_distintos": n_cli,
+        "predios_distintos": n_pred,
+        "series_distintas": n_ser,
+        "clientes": txt_cli,
+        "predios": txt_pred,
+        "series": txt_ser,
+        "detalle": detalle,
+    })
+
+  df_res = pd.DataFrame(registros_resumen)
+  return df_res.sort_values(
+      by=["total_duplicados", columna], ascending=[False, True]
+  ).reset_index(drop=True)
+
+
+def eliminar_duplicados_columna(
+    engine_pg, columna, conservar="primero", valores_especificos=None
+):
+  """Elimina filas duplicadas en usuarios_miaa_conmedidor para una columna dada."""
+  keep_mode = "MIN(ctid)" if conservar == "primero" else "MAX(ctid)"
+  if valores_especificos:
+    placeholders = ", ".join(
+        [f":v_{i}" for i in range(len(valores_especificos))]
+    )
+    params = {f"v_{i}": str(v) for i, v in enumerate(valores_especificos)}
+    query_delete = text(f"""
+        DELETE FROM "Usuarios"."usuarios_miaa_conmedidor"
+        WHERE TRIM(CAST("{columna}" AS TEXT)) IN ({placeholders})
+          AND ctid NOT IN (
+              SELECT {keep_mode}
+              FROM "Usuarios"."usuarios_miaa_conmedidor"
+              WHERE TRIM(CAST("{columna}" AS TEXT)) IN ({placeholders})
+              GROUP BY TRIM(CAST("{columna}" AS TEXT))
+          );
+    """)
+  else:
+    params = {}
+    query_delete = text(f"""
+        DELETE FROM "Usuarios"."usuarios_miaa_conmedidor"
+        WHERE ctid NOT IN (
+            SELECT {keep_mode}
+            FROM "Usuarios"."usuarios_miaa_conmedidor"
+            WHERE "{columna}" IS NOT NULL 
+              AND TRIM(CAST("{columna}" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
+            GROUP BY "{columna}"
+        )
+        AND "{columna}" IS NOT NULL
+        AND TRIM(CAST("{columna}" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0');
+    """)
+
+  with engine_pg.connect() as conn_del:
+    res_del = conn_del.execute(query_delete, params)
+    conn_del.commit()
+    return res_del.rowcount if hasattr(res_del, "rowcount") else 0
 
 
 @st.cache_data(ttl=600)
@@ -1666,138 +1783,274 @@ with tab1:
   # ==========================================
   # SECCIÓN: GESTIÓN Y DETECCIÓN DE DUPLICADOS
   # ==========================================
+  if "dup_resultado_data" not in st.session_state:
+    st.session_state.dup_resultado_data = None
+
   with st.container(border=True):
     st.markdown("#### 👥 Detección y Gestión de Registros Duplicados")
     st.markdown(
-        "Detecta registros duplicados en la base de datos"
-        " `usuarios_miaa_conmedidor` evaluando la coincidencia por el campo"
-        " **Predio_Viv** u otros criterios de unicidad."
+        "Detecta registros duplicados en `usuarios_miaa_conmedidor` por"
+        " **`_Serie`**, **`Predio_Viv`** o **`Cliente`**, mostrando cuántos"
+        " predios, clientes o series distintos tiene cada caso. Recuerda que en"
+        " **`_Serie`** **no debe existir ningún número de serie repetido**."
     )
 
     col_dup1, col_dup2 = st.columns(2)
     with col_dup1:
       columna_duplicidad = st.selectbox(
           "Columna para evaluar duplicidad",
-          ["Predio_Viv", "_Serie", "Cliente"],
+          ["_Serie", "Predio_Viv", "Cliente"],
           key="sel_col_duplicados",
       )
     with col_dup2:
-      accion_duplicados = st.selectbox(
-          "Acción sobre duplicados",
+      criterio_conservar = st.selectbox(
+          "Criterio al eliminar duplicados",
           [
-              "Ver listado de duplicados",
-              "Eliminar duplicados (mantener el primero)",
-              "Eliminar duplicados (mantener el último)",
+              "Mantener el primero (MIN ctid)",
+              "Mantener el último (MAX ctid)",
           ],
-          key="sel_accion_duplicados",
+          key="sel_conservar_duplicados",
       )
 
+    modo_conservar = (
+        "primero" if "primero" in criterio_conservar.lower() else "ultimo"
+    )
+
     if st.button(
-        "Ejecutar Análisis / Gestión de Duplicados",
+        "Ejecutar Análisis de Duplicados",
         key="btn_ejecutar_duplicados",
         use_container_width=True,
     ):
       try:
         engine_pg = obtener_motor_postgres()
-        query_check_dup = text(f"""
-                    SELECT "{columna_duplicidad}", COUNT(*) as total_duplicados
-                    FROM "Usuarios"."usuarios_miaa_conmedidor"
-                    WHERE "{columna_duplicidad}" IS NOT NULL 
-                      AND TRIM(CAST("{columna_duplicidad}" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                    GROUP BY "{columna_duplicidad}"
-                    HAVING COUNT(*) > 1
-                    ORDER BY total_duplicados DESC;
-                """)
-        with engine_pg.connect() as conn_dup:
-          df_dup_res = pd.read_sql(query_check_dup, con=conn_dup)
-
-        if df_dup_res.empty:
-          st.success(
-              f"✨ ¡No se encontraron registros duplicados evaluando por el"
-              f" campo **{columna_duplicidad}**!"
-          )
-        else:
-          total_grupos_dup = len(df_dup_res)
-          total_filas_repetidas = (
-              df_dup_res["total_duplicados"].sum() - total_grupos_dup
-          )
-          st.warning(
-              f"⚠️ Se detectaron **{total_grupos_dup:,}** valores duplicados"
-              f" (que agrupan un total de **{total_filas_repetidas:,}**"
-              f" registros repetidos) en el campo `{columna_duplicidad}`."
-          )
-
-          if accion_duplicados == "Ver listado de duplicados":
-            st.markdown(
-                "##### 📋 Detalle de Grupos Duplicados en la Base de Datos:"
+        df_dup_res = consultar_duplicados_columna(engine_pg, columna_duplicidad)
+        df_rows_dup = pd.DataFrame()
+        if not df_dup_res.empty:
+          lista_valores_dup = df_dup_res[columna_duplicidad].tolist()
+          if lista_valores_dup:
+            format_strings = ",".join(
+                [f":val_{i}" for i in range(len(lista_valores_dup))]
             )
-            st.dataframe(df_dup_res, use_container_width=True, height=300)
-
-            lista_valores_dup = df_dup_res[columna_duplicidad].tolist()
-            if lista_valores_dup:
-              format_strings = ",".join(
-                  [f":val_{i}" for i in range(len(lista_valores_dup))]
-              )
-              params = {
-                  f"val_{i}": val for i, val in enumerate(lista_valores_dup)
-              }
-              cols_dup_rows = construir_select_geom_wkt(
-                  engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
-              )
-              query_rows_dup = text(f"""
-                                SELECT {cols_dup_rows}
-                                FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                                WHERE u."{columna_duplicidad}" IN ({format_strings})
-                                ORDER BY u."{columna_duplicidad}";
-                            """)
-              with engine_pg.connect() as conn_drows:
-                df_rows_dup = pd.read_sql(
-                    query_rows_dup, con=conn_drows, params=params
-                )
-              st.markdown("##### 🔍 Registros Completos Afectados:")
-              st.dataframe(df_rows_dup, use_container_width=True, height=350)
-
-          else:
-            keep_mode = (
-                "MIN(ctid)"
-                if "primero" in accion_duplicados.lower()
-                else "MAX(ctid)"
+            params = {
+                f"val_{i}": val for i, val in enumerate(lista_valores_dup)
+            }
+            cols_dup_rows = construir_select_geom_wkt(
+                engine_pg, "Usuarios", "usuarios_miaa_conmedidor", alias="u"
             )
-            query_delete_dup = text(f"""
-                        DELETE FROM "Usuarios"."usuarios_miaa_conmedidor"
-                        WHERE ctid NOT IN (
-                            SELECT {keep_mode}
-                            FROM "Usuarios"."usuarios_miaa_conmedidor"
-                            WHERE "{columna_duplicidad}" IS NOT NULL 
-                              AND TRIM(CAST("{columna_duplicidad}" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0')
-                            GROUP BY "{columna_duplicidad}"
-                        )
-                        AND "{columna_duplicidad}" IS NOT NULL
-                        AND TRIM(CAST("{columna_duplicidad}" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', '0');
-                    """)
-            with engine_pg.connect() as conn_del:
-              res_del = conn_del.execute(query_delete_dup)
-              conn_del.commit()
-              filas_eliminadas = (
-                  res_del.rowcount if hasattr(res_del, "rowcount") else 0
+            query_rows_dup = text(f"""
+                SELECT {cols_dup_rows}
+                FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
+                WHERE TRIM(CAST(u."{columna_duplicidad}" AS TEXT)) IN ({format_strings})
+                ORDER BY u."{columna_duplicidad}";
+            """)
+            with engine_pg.connect() as conn_drows:
+              df_rows_dup = pd.read_sql(
+                  query_rows_dup, con=conn_drows, params=params
               )
 
-            agregar_log(
-                f"🗑️ [DUPLICADOS ELIMINADOS] Se eliminaron"
-                f" {filas_eliminadas:,} registros duplicados basándose en"
-                f" '{columna_duplicidad}'.",
-                consola_placeholder=consola_placeholder,
-            )
-            st.success(
-                f"¡Se han eliminado correctamente **{filas_eliminadas:,}**"
-                " registros duplicados de la tabla!"
-            )
-            st.rerun()
-
+        st.session_state.dup_resultado_data = {
+            "columna": columna_duplicidad,
+            "df_resumen": df_dup_res,
+            "df_filas": df_rows_dup,
+        }
       except Exception as e:
-        st.error(
-            f"❌ Error al procesar la gestión de registros duplicados: {e}"
+        st.error(f"❌ Error al analizar duplicados: {e}")
+
+    st.markdown("##### ⚡ Acciones Rápidas por Campo (Eliminar Duplicados)")
+    col_b_ser, col_b_pred, col_b_cli = st.columns(3)
+
+    with col_b_ser:
+      if st.button(
+          "🗑️ Eliminar Duplicados de _Serie",
+          key="btn_del_dup_serie",
+          use_container_width=True,
+      ):
+        try:
+          engine_pg = obtener_motor_postgres()
+          eliminados = eliminar_duplicados_columna(
+              engine_pg, "_Serie", conservar=modo_conservar
+          )
+          agregar_log(
+              f"🗑️ [DUPLICADOS _SERIE] Eliminados {eliminados:,} registros"
+              f" duplicados ({modo_conservar}).",
+              consola_placeholder=consola_placeholder,
+          )
+          st.success(
+              f"Se eliminaron **{eliminados:,}** duplicados de **`_Serie`**."
+          )
+          st.session_state.dup_resultado_data = None
+          st.cache_data.clear()
+          st.rerun()
+        except Exception as e:
+          st.error(f"❌ Error al eliminar duplicados de _Serie: {e}")
+
+    with col_b_pred:
+      if st.button(
+          "🗑️ Eliminar Duplicados de Predio_Viv",
+          key="btn_del_dup_predio",
+          use_container_width=True,
+      ):
+        try:
+          engine_pg = obtener_motor_postgres()
+          eliminados = eliminar_duplicados_columna(
+              engine_pg, "Predio_Viv", conservar=modo_conservar
+          )
+          agregar_log(
+              f"🗑️ [DUPLICADOS PREDIO_VIV] Eliminados {eliminados:,} registros"
+              f" duplicados ({modo_conservar}).",
+              consola_placeholder=consola_placeholder,
+          )
+          st.success(
+              f"Se eliminaron **{eliminados:,}** duplicados de"
+              " **`Predio_Viv`**."
+          )
+          st.session_state.dup_resultado_data = None
+          st.cache_data.clear()
+          st.rerun()
+        except Exception as e:
+          st.error(f"❌ Error al eliminar duplicados de Predio_Viv: {e}")
+
+    with col_b_cli:
+      if st.button(
+          "🗑️ Eliminar Duplicados de Cliente",
+          key="btn_del_dup_cliente",
+          use_container_width=True,
+      ):
+        try:
+          engine_pg = obtener_motor_postgres()
+          eliminados = eliminar_duplicados_columna(
+              engine_pg, "Cliente", conservar=modo_conservar
+          )
+          agregar_log(
+              f"🗑️ [DUPLICADOS CLIENTE] Eliminados {eliminados:,} registros"
+              f" duplicados ({modo_conservar}).",
+              consola_placeholder=consola_placeholder,
+          )
+          st.success(
+              f"Se eliminaron **{eliminados:,}** duplicados de"
+              " **`Cliente`**."
+          )
+          st.session_state.dup_resultado_data = None
+          st.cache_data.clear()
+          st.rerun()
+        except Exception as e:
+          st.error(f"❌ Error al eliminar duplicados de Cliente: {e}")
+
+    dup_data = st.session_state.dup_resultado_data
+    if dup_data is not None:
+      col_analizada = dup_data["columna"]
+      df_dup_res = dup_data["df_resumen"]
+      df_rows_dup = dup_data["df_filas"]
+
+      if df_dup_res.empty:
+        st.success(
+            f"✨ ¡No se encontraron registros duplicados evaluando por el"
+            f" campo **{col_analizada}**!"
         )
+      else:
+        total_grupos_dup = len(df_dup_res)
+        total_filas_repetidas = (
+            df_dup_res["total_duplicados"].sum() - total_grupos_dup
+        )
+        st.warning(
+            f"⚠️ Se detectaron **{total_grupos_dup:,}** valores duplicados"
+            f" (que agrupan un total de **{total_filas_repetidas:,}**"
+            f" registros repetidos) en el campo `{col_analizada}`."
+        )
+
+        st.markdown(
+            "##### 📋 Detalle de Grupos Duplicados en la Base de Datos:"
+        )
+        st.dataframe(df_dup_res, use_container_width=True, height=280)
+
+        st.markdown("##### 📝 Lectura Detallada por Registro:")
+        for _, r_det in df_dup_res.iterrows():
+          st.markdown(
+              f"- **`{r_det[col_analizada]}`**: {r_det['detalle']}"
+          )
+
+        valores_disponibles = [
+            str(v).strip()
+            for v in df_dup_res[col_analizada].dropna().tolist()
+            if str(v).strip() != ""
+        ]
+        valores_seleccionados = st.multiselect(
+            f"Selecciona los valores específicos de `{col_analizada}` cuyos"
+            " duplicados deseas eliminar:",
+            options=valores_disponibles,
+            key="ms_valores_dup_eliminar",
+        )
+
+        col_sel_del1, col_sel_del2 = st.columns(2)
+        with col_sel_del1:
+          if st.button(
+              "🗑️ Eliminar Duplicados Seleccionados"
+              f" ({len(valores_seleccionados)})",
+              type="primary",
+              key="btn_del_dup_seleccionados",
+              use_container_width=True,
+          ):
+            if not valores_seleccionados:
+              st.error(
+                  "Selecciona al menos un valor de la lista para eliminar sus"
+                  " duplicados."
+              )
+            else:
+              try:
+                engine_pg = obtener_motor_postgres()
+                eliminados = eliminar_duplicados_columna(
+                    engine_pg,
+                    col_analizada,
+                    conservar=modo_conservar,
+                    valores_especificos=valores_seleccionados,
+                )
+                agregar_log(
+                    f"🗑️ [DUPLICADOS SELECCIONADOS] Columna '{col_analizada}',"
+                    f" valores {valores_seleccionados}: eliminados"
+                    f" {eliminados:,} registros.",
+                    consola_placeholder=consola_placeholder,
+                )
+                st.success(
+                    f"¡Se eliminaron **{eliminados:,}** registros duplicados"
+                    f" para los valores seleccionados de `{col_analizada}`!"
+                )
+                st.session_state.dup_resultado_data = None
+                st.cache_data.clear()
+                st.rerun()
+              except Exception as e:
+                st.error(
+                    f"❌ Error al eliminar duplicados seleccionados: {e}"
+                )
+
+        with col_sel_del2:
+          if st.button(
+              f"🗑️ Eliminar TODOS los Duplicados de `{col_analizada}`",
+              key="btn_del_todos_dup_col_actual",
+              use_container_width=True,
+          ):
+            try:
+              engine_pg = obtener_motor_postgres()
+              eliminados = eliminar_duplicados_columna(
+                  engine_pg, col_analizada, conservar=modo_conservar
+              )
+              agregar_log(
+                  f"🗑️ [TODOS DUPLICADOS {col_analizada}] Eliminados"
+                  f" {eliminados:,} registros.",
+                  consola_placeholder=consola_placeholder,
+              )
+              st.success(
+                  f"¡Se eliminaron **{eliminados:,}** registros duplicados"
+                  f" de `{col_analizada}`!"
+              )
+              st.session_state.dup_resultado_data = None
+              st.cache_data.clear()
+              st.rerun()
+            except Exception as e:
+              st.error(f"❌ Error al eliminar duplicados: {e}")
+
+        if not df_rows_dup.empty:
+          st.markdown("##### 🔍 Registros Completos Afectados:")
+          st.dataframe(df_rows_dup, use_container_width=True, height=350)
 
 with tab2:
   st.subheader(
