@@ -118,11 +118,16 @@ if "logs" not in st.session_state:
   ]
 
 
-def agregar_log(mensaje):
+def agregar_log(mensaje, consola_placeholder=None):
   timestamp = datetime.now(ZONA_MEXICO).strftime("%H:%M:%S")
   st.session_state.logs.insert(0, f"[{timestamp}] {mensaje}")
   if len(st.session_state.logs) > 300:
     st.session_state.logs.pop()
+  if consola_placeholder is not None:
+    logs_html = "<br>".join(st.session_state.logs)
+    consola_placeholder.markdown(
+        f'<div class="terminal-box">{logs_html}</div>', unsafe_allow_html=True
+    )
 
 
 # ==========================================
@@ -444,12 +449,7 @@ def ejecutar_sincronizacion_automatica(
     consola_placeholder=None,
 ):
   def actualizar_progreso(valor_pct, mensaje):
-    agregar_log(mensaje)
-    if consola_placeholder is not None:
-      logs_html = "<br>".join(st.session_state.logs)
-      consola_placeholder.markdown(
-          f'<div class="terminal-box">{logs_html}</div>', unsafe_allow_html=True
-      )
+    agregar_log(mensaje, consola_placeholder=consola_placeholder)
     if barra_progreso_placeholder is not None:
       barra_progreso_placeholder.progress(
           valor_pct,
@@ -935,7 +935,8 @@ with col_limpieza:
 
           agregar_log(
               f"🧹 Limpieza masiva ejecutada. Campos vaciados en toda la tabla:"
-              f" {campos_a_limpiar_masivo}"
+              f" {campos_a_limpiar_masivo}",
+              consola_placeholder=consola_placeholder,
           )
           st.success(
               "¡Los campos seleccionados fueron vaciados en todos los"
@@ -1088,7 +1089,8 @@ with tab1:
 
         agregar_log(
             f"🛠 [CORRECCIÓN DISCREPANCIA] Se actualizaron {filas_corregidas}"
-            " registros para establecer etapa = '2'."
+            " registros para establecer etapa = '2'.",
+            consola_placeholder=consola_placeholder,
         )
         st.success(
             f"¡Se han actualizado correctamente **{filas_corregidas}**"
@@ -1332,7 +1334,8 @@ with tab1:
             agregar_log(
                 f"🗑️ [DUPLICADOS ELIMINADOS] Se eliminaron"
                 f" {filas_eliminadas:,} registros duplicados basándose en"
-                f" '{columna_duplicidad}'."
+                f" '{columna_duplicidad}'.",
+                consola_placeholder=consola_placeholder,
             )
             st.success(
                 f"¡Se han eliminado correctamente **{filas_eliminadas:,}**"
@@ -1577,7 +1580,8 @@ with tab3:
           sheet_csv_url = "https://docs.google.com/spreadsheets/d/1Ovj2DZ19Y8H4BtamnVwB71c2dyHC3dyVmau-tMbWre8/export?format=csv&gid=632917467"
 
           agregar_log(
-              "📥 [GOOGLE SHEETS] Descargando datos de la hoja 'etapa1'..."
+              "📥 [GOOGLE SHEETS] Descargando datos de la hoja 'etapa1'...",
+              consola_placeholder=consola_placeholder,
           )
           df_sheets = pd.read_csv(sheet_csv_url)
 
@@ -1616,7 +1620,8 @@ with tab3:
 
               agregar_log(
                   "📦 [GOOGLE SHEETS] Se obtuvieron"
-                  f" {len(df_sheets_clean):,} registros. Subiendo a staging..."
+                  f" {len(df_sheets_clean):,} registros. Subiendo a staging...",
+                  consola_placeholder=consola_placeholder,
               )
 
               df_sheets_clean.to_sql(
@@ -1630,7 +1635,8 @@ with tab3:
 
               agregar_log(
                   "⚡ [DB UPDATE] Ejecutando UPDATE masivo en"
-                  ' "Medidores"."medidores_inteligentes"...'
+                  ' "Medidores"."medidores_inteligentes"...',
+                  consola_placeholder=consola_placeholder,
               )
 
               query_update_sheets = text("""
@@ -1698,7 +1704,8 @@ with tab3:
               agregar_log(
                   "🎉 [ACTUALIZACIÓN COMPLETADA] Registros actualizados en"
                   f" medidores_inteligentes: {filas_actualizadas:,} desde Google"
-                  " Sheets."
+                  " Sheets.",
+                  consola_placeholder=consola_placeholder,
               )
               st.success(
                   "¡Actualización completada exitosamente! Registros"
@@ -1756,7 +1763,8 @@ with tab3:
 
           agregar_log(
               "⚡ [DB UPDATE] Se actualizó exitosamente el campo 'etapa' a '1'"
-              " en todos los registros de Medidores.medidores_inteligentes."
+              " en todos los registros de Medidores.medidores_inteligentes.",
+              consola_placeholder=consola_placeholder,
           )
           st.success(
               "¡Se han actualizado correctamente todos los registros con la"
@@ -1825,7 +1833,8 @@ with tab3:
           agregar_log(
               "🔗 [JOIN EXITOSO] Se sincronizó el campo 'etapa' desde"
               " medidores_inteligentes hacia usuarios_miaa_conmedidor por"
-              f" predio. Filas afectadas: {filas_afectadas}"
+              f" predio. Filas afectadas: {filas_afectadas}",
+              consola_placeholder=consola_placeholder,
           )
           st.success(
               f"¡Sincronización por predio completada con éxito! Filas"
@@ -1958,10 +1967,10 @@ with tab4:
   st.markdown(
       "Audita `medidores_inteligentes` frente a `usuarios_miaa_conmedidor`,"
       " verifica **números de `Cliente` duplicados** y **números de serie"
-      " repetidos**, y analiza por qué existen más registros con `etapa = '1'`"
-      " en `usuarios_miaa_conmedidor` que en `medidores_inteligentes`"
-      " (teniendo en cuenta que `Predio_Viv` sí puede repetirse, pero `Cliente`"
-      " y serie del medidor no)."
+      " (`_Serie` / `serie`) repetidos**, y analiza por qué existen más"
+      " registros con `etapa = '1'` en `usuarios_miaa_conmedidor` que en"
+      " `medidores_inteligentes` (teniendo en cuenta que `Predio_Viv` sí puede"
+      " repetirse, pero `Cliente` y serie del medidor no)."
   )
 
   if "auditoria_tab4_data" not in st.session_state:
@@ -1974,6 +1983,11 @@ with tab4:
       use_container_width=True,
   ):
     try:
+      agregar_log(
+          "🔎 [AUDITORÍA TAB 4] Iniciando auditoría integral entre"
+          " medidores_inteligentes y usuarios_miaa_conmedidor...",
+          consola_placeholder=consola_placeholder,
+      )
       engine_pg = obtener_motor_postgres()
       cols_m_wkt = construir_select_geom_wkt(
           engine_pg, "Medidores", "medidores_inteligentes", alias="m"
@@ -1983,6 +1997,11 @@ with tab4:
       )
 
       with engine_pg.connect() as conn_aud:
+        agregar_log(
+            "📊 [AUDITORÍA TAB 4] Paso 1/6: Contando totales y registros por"
+            " etapa...",
+            consola_placeholder=consola_placeholder,
+        )
         total_mi_aud = (
             conn_aud.execute(
                 text('SELECT COUNT(*) FROM "Medidores"."medidores_inteligentes"')
@@ -2023,7 +2042,11 @@ with tab4:
             con=conn_aud,
         )
 
-        # Medidores en medidores_inteligentes que no aparecen en usuarios_miaa_conmedidor
+        agregar_log(
+            "🔍 [AUDITORÍA TAB 4] Paso 2/6: Identificando medidores que no"
+            " aparecen en usuarios_miaa_conmedidor...",
+            consola_placeholder=consola_placeholder,
+        )
         query_ausentes_en_usuarios = text(f"""
             SELECT {cols_m_wkt}
             FROM "Medidores"."medidores_inteligentes" AS m
@@ -2046,7 +2069,11 @@ with tab4:
             query_ausentes_en_usuarios, con=conn_aud
         )
 
-        # Casos etapa = '2' en usuarios y etapa = '1' en medidores_inteligentes (por Cliente o por serie)
+        agregar_log(
+            "🔄 [AUDITORÍA TAB 4] Paso 3/6: Buscando cruces donde usuarios"
+            " tienen etapa = '2' y medidores_inteligentes etapa = '1'...",
+            consola_placeholder=consola_placeholder,
+        )
         query_u2_m1_cli = text("""
             SELECT
                 'Por Cliente' AS criterio_cruce,
@@ -2057,7 +2084,7 @@ with tab4:
                 m.cliente AS cliente_mi,
                 u."Cliente" AS cliente_u,
                 m.serie AS serie_mi,
-                u."_Serie" AS serie_u,
+                u."_Serie" AS "_Serie",
                 TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
                 TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
                 m.domicilio,
@@ -2082,7 +2109,7 @@ with tab4:
                 m.cliente AS cliente_mi,
                 u."Cliente" AS cliente_u,
                 m.serie AS serie_mi,
-                u."_Serie" AS serie_u,
+                u."_Serie" AS "_Serie",
                 TRIM(CAST(m.etapa AS TEXT)) AS etapa_medidores_inteligentes,
                 TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios_miaa,
                 m.domicilio,
@@ -2096,11 +2123,15 @@ with tab4:
               AND TRIM(CAST(m.etapa AS TEXT)) = '1'
         """)
         df_u2_m1_ser = pd.read_sql(query_u2_m1_ser, con=conn_aud)
-        df_u2_m1 = pd.concat([df_u2_m1_cli, df_u2_m1_ser], ignore_index=True).drop_duplicates(
-            subset=["fid", "cliente_mi", "serie_mi"]
-        )
+        df_u2_m1 = pd.concat(
+            [df_u2_m1_cli, df_u2_m1_ser], ignore_index=True
+        ).drop_duplicates(subset=["fid", "cliente_mi", "serie_mi"])
 
-        # Clientes duplicados en usuarios_miaa_conmedidor y medidores_inteligentes
+        agregar_log(
+            "🚫 [AUDITORÍA TAB 4] Paso 4/6: Verificando unicidad de Cliente y"
+            " _Serie / serie en ambas tablas...",
+            consola_placeholder=consola_placeholder,
+        )
         df_dup_cliente_u = pd.read_sql(
             text("""
                 SELECT TRIM(CAST("Cliente" AS TEXT)) AS cliente,
@@ -2133,10 +2164,9 @@ with tab4:
             con=conn_aud,
         )
 
-        # Series duplicadas en usuarios_miaa_conmedidor y medidores_inteligentes
         df_dup_serie_u = pd.read_sql(
             text("""
-                SELECT TRIM(CAST("_Serie" AS TEXT)) AS serie_medidor,
+                SELECT TRIM(CAST("_Serie" AS TEXT)) AS "_Serie",
                        COUNT(*) AS veces_repetida,
                        COUNT(DISTINCT TRIM(CAST("Cliente" AS TEXT))) AS clientes_distintos,
                        STRING_AGG(DISTINCT TRIM(CAST("Cliente" AS TEXT)), ', ') AS clientes,
@@ -2146,7 +2176,7 @@ with tab4:
                   AND TRIM(CAST("_Serie" AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
                 GROUP BY TRIM(CAST("_Serie" AS TEXT))
                 HAVING COUNT(*) > 1
-                ORDER BY veces_repetida DESC, serie_medidor
+                ORDER BY veces_repetida DESC, "_Serie"
             """),
             con=conn_aud,
         )
@@ -2168,7 +2198,11 @@ with tab4:
             con=conn_aud,
         )
 
-        # Registros en usuarios_miaa_conmedidor con etapa = '1' sin correspondencia en etapa = '1' de medidores_inteligentes
+        agregar_log(
+            "📌 [AUDITORÍA TAB 4] Paso 5/6: Analizando registros Etapa 1 en"
+            " usuarios_miaa_conmedidor vs medidores_inteligentes...",
+            consola_placeholder=consola_placeholder,
+        )
         query_u1_sin_match_mi = text(f"""
             SELECT {cols_u_wkt}
             FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
@@ -2195,14 +2229,13 @@ with tab4:
             query_u1_sin_match_mi, con=conn_aud
         )
 
-        # Registros con etapa = '1' en usuarios que aparecen en medidores_inteligentes con etapa distinta de '1'
         query_u1_en_mi_otra_etapa = text("""
             SELECT
                 TRIM(CAST(u."Predio_Viv" AS TEXT)) AS predio_viv_u,
                 TRIM(CAST(m.predio AS TEXT)) AS predio_mi,
                 u."Cliente" AS cliente_u,
                 m.cliente AS cliente_mi,
-                u."_Serie" AS serie_u,
+                u."_Serie" AS "_Serie",
                 m.serie AS serie_mi,
                 TRIM(CAST(u.etapa AS TEXT)) AS etapa_usuarios,
                 COALESCE(NULLIF(TRIM(CAST(m.etapa AS TEXT)), ''), 'Sin etapa') AS etapa_medidores_inteligentes,
@@ -2235,14 +2268,20 @@ with tab4:
           "ejecutado_en": datetime.now(ZONA_MEXICO).strftime("%H:%M:%S"),
       }
       agregar_log(
-          "✅ [AUDITORÍA TAB 4] Auditoría completa ejecutada correctamente."
+          f"✅ [AUDITORÍA TAB 4] Paso 6/6: Auditoría completada. Total MI:"
+          f" {total_mi_aud:,} | Ausentes en usuarios:"
+          f" {len(df_ausentes_usuarios):,} | Etapa 1 U vs MI: {total_u_e1:,}"
+          f" vs {total_mi_e1:,} | U etapa 2 / MI etapa 1: {len(df_u2_m1):,}.",
+          consola_placeholder=consola_placeholder,
       )
 
     except Exception as e:
       st.error(f"❌ Error al ejecutar la auditoría en la pestaña 4: {e}")
-      agregar_log(f"❌ [ERROR AUDITORÍA TAB 4] {e}")
+      agregar_log(
+          f"❌ [ERROR AUDITORÍA TAB 4] {e}",
+          consola_placeholder=consola_placeholder,
+      )
 
-  # Renderizar resultados guardados en session_state para que persistan en reruns
   aud_data = st.session_state.auditoria_tab4_data
   if aud_data is not None:
     total_mi_aud = aud_data["total_mi_aud"]
@@ -2325,7 +2364,7 @@ with tab4:
       st.markdown(
           "El campo `Predio_Viv` **sí puede repetirse** entre distintos"
           " clientes/unidades, pero **cada `Cliente` y cada número de serie"
-          " de medidor debe ser único**.\n"
+          " (`_Serie` / `serie`) debe ser único**.\n"
           f"- **Etapa 1 en `usuarios_miaa_conmedidor`:** **{total_u_e1:,}**\n"
           f"- **Etapa 1 en `medidores_inteligentes`:** **{total_mi_e1:,}**\n"
           f"- **Diferencia neta (`usuarios` − `medidores_inteligentes`):**"
@@ -2341,7 +2380,7 @@ with tab4:
           " aparecen en `medidores_inteligentes` con etapa distinta de"
           " `'1'`:**"
           f" **{len(df_u1_en_mi_otra_etapa):,}** registros.\n"
-          "3. **Incumplimiento de unicidad de `Cliente` o número de serie**"
+          "3. **Incumplimiento de unicidad de `Cliente` o `_Serie` / `serie`**"
           " (ver tablas de duplicados abajo)."
       )
 
@@ -2416,11 +2455,11 @@ with tab4:
             " `usuarios_miaa_conmedidor`:"
         )
         if df_dup_serie_u.empty:
-          st.success("Sin números de serie repetidos en usuarios.")
+          st.success("Sin números de serie (`_Serie`) repetidos en usuarios.")
         else:
           st.warning(
               f"Se encontraron **{len(df_dup_serie_u):,}** números de serie"
-              " repetidos."
+              " (`_Serie`) repetidos."
           )
           st.dataframe(df_dup_serie_u, use_container_width=True, height=240)
 
@@ -2528,9 +2567,18 @@ with tab4:
                         UPDATE "Medidores"."medidores_inteligentes" AS m
                         SET etapa = '2'
                         FROM "Usuarios"."usuarios_miaa_conmedidor" AS u
-                        WHERE TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
-                          AND m.cliente IS NOT NULL
-                          AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                        WHERE (
+                            (
+                                TRIM(CAST(u."Cliente" AS TEXT)) = TRIM(CAST(m.cliente AS TEXT))
+                                AND m.cliente IS NOT NULL
+                                AND TRIM(CAST(m.cliente AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                            )
+                            OR (
+                                TRIM(CAST(u."_Serie" AS TEXT)) = TRIM(CAST(m.serie AS TEXT))
+                                AND m.serie IS NOT NULL
+                                AND TRIM(CAST(m.serie AS TEXT)) NOT IN ('', 'none', 'nan', 'null', 'None', 'NaN', '0')
+                            )
+                        )
                           AND TRIM(CAST(u.etapa AS TEXT)) = '2'
                           AND TRIM(CAST(m.etapa AS TEXT)) = '1'
                     """)
@@ -2541,7 +2589,8 @@ with tab4:
 
           agregar_log(
               f"🔄 [ALINEACIÓN ETAPA] Se actualizaron {filas_al:,} registros"
-              " en medidores_inteligentes a etapa = '2'."
+              " en medidores_inteligentes a etapa = '2'.",
+              consola_placeholder=consola_placeholder,
           )
           st.success(
               f"¡Se actualizaron **{filas_al:,}** registros en"
