@@ -141,7 +141,7 @@ SHEET_ETAPA1_URL = (
     f"https://docs.google.com/spreadsheets/d/{SHEET_ID_PRINCIPAL}/export?format=csv&gid=632917467"
 )
 SHEET_ETAPA2_URL = (
-    f"https://docs.google.com/spreadsheets/d/{SHEET_ID_PRINCIPAL}/gviz/tq?tqx=out:csv&sheet=etapa2"
+    f"https://docs.google.com/spreadsheets/d/{SHEET_ID_PRINCIPAL}/export?format=csv&gid=1668332296"
 )
 
 
@@ -198,7 +198,7 @@ def obtener_columnas_tabla(engine_pg, schema, table):
 
 
 def calcular_candidatos_sheets_etapa2(engine_pg):
-  """Descarga la hoja etapa2 y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor."""
+  """Descarga la hoja etapa2 (gid=1668332296) y calcula qué registros son candidatos nuevos a insertar en usuarios_miaa_conmedidor."""
   df_s2 = pd.read_csv(SHEET_ETAPA2_URL)
   if df_s2.empty:
     return {
